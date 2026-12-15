@@ -2,13 +2,15 @@
 
 Run with: python -m src.models.train --model baseline
      or: python -m src.models.train --model lgbm
+     or: python -m src.models.train --model iforest   (RQ2: the anomaly score alone)
+     or: python -m src.models.train --model lgbm_if   (RQ2: LightGBM + the anomaly score)
 
 It reads the stage 2 tables, which hold blocks 1-4 only, so the final test
 blocks 5-6 are never touched. The model is fitted on the training rows
 (blocks 1-3 minus the gap) and then scores block 4. Block-4 labels are read
 only to evaluate the alerts, never to fit anything, so every number here is a
-Milestone 2 *validation* result. Both models go through the same evaluation
-code, so their results tables can be compared row by row (RQ1).
+*validation* result. Every model goes through the same evaluation code, so
+the results tables can be compared row by row (RQ1, RQ2).
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import json
 import logging
 import time
 
+import numpy as np
 import pandas as pd
 
 from src.data.load import KEY
@@ -27,12 +30,14 @@ from src.evaluation.policy import DAY, SCORE
 from src.features.engineer import AMOUNT
 from src.features.preprocess import LABEL
 from src.models.baseline import fit_baseline, one_hot_columns
+from src.models.iforest import anomaly_score, fit_iforest
 from src.models.lgbm import fit_lgbm
 from src.utils.config import load_config, set_seed
 
 logger = logging.getLogger(__name__)
 
-MODELS = ["baseline", "lgbm"]
+MODELS = ["baseline", "lgbm", "iforest", "lgbm_if"]
+IF_SCORE = "if_score"  # lgbm_if: the anomaly score, added as LightGBM's last feature (D17)
 # Besides the score, the policy and metrics need the ID (tie-break), day, label and raw amount,
 # and the card-level metrics (D19) need the proxy card ID. None of these is a model input.
 EVAL_COLUMNS = [KEY, DAY, LABEL, AMOUNT, UID]
@@ -41,10 +46,16 @@ EVAL_COLUMNS = [KEY, DAY, LABEL, AMOUNT, UID]
 def fit_model(name: str, train: pd.DataFrame, state: dict, cfg: dict) -> tuple[object, list[str]]:
     """Fit the named model on the training rows.
 
-    Returns the model and the columns it scores from. Both models use the same
+    Returns the model and the columns it scores from. All models use the same
     numeric features; the baseline also one-hot encodes its low-cardinality
     text columns. LightGBM refuses a table with extra columns, so each model is
     given exactly its own columns, never the ID, label or raw amount.
+
+    iforest is the anomaly score alone and never reads the label. lgbm_if fits
+    the same forest, adds its score to every training row as one more feature,
+    then fits LightGBM exactly as lgbm does. Its model is the pair (forest,
+    LightGBM), because a new row needs the forest's score before LightGBM can
+    score it (see score_rows).
     """
     features = state["features"]
     if name == "baseline":
@@ -56,7 +67,33 @@ def fit_model(name: str, train: pd.DataFrame, state: dict, cfg: dict) -> tuple[o
     if name == "lgbm":
         model = fit_lgbm(train, features, cfg["lgbm"], cfg["split"]["gap_days"], cfg["seed"])
         return model, features
+    if name == "iforest":
+        return fit_iforest(train, features, cfg["iforest"], cfg["seed"]), features
+    if name == "lgbm_if":
+        forest = fit_iforest(train, features, cfg["iforest"], cfg["seed"])
+        with_score = train.assign(**{IF_SCORE: anomaly_score(forest, train, features)})
+        model = fit_lgbm(with_score, features + [IF_SCORE], cfg["lgbm"], cfg["split"]["gap_days"], cfg["seed"])
+        logger.info("lgbm_if: anomaly score added as feature %d", len(features) + 1)
+        return (forest, model), features
     raise ValueError(f"Unknown model {name!r}; choose from {MODELS}")
+
+
+def score_rows(name: str, model: object, df: pd.DataFrame, columns: list[str]) -> np.ndarray:
+    """Score each row with a model from fit_model: higher = more suspicious.
+
+    baseline, lgbm and lgbm_if give a fraud probability. iforest gives the
+    anomaly score, which is not a probability but ranks the rows, and the
+    ranking is all Policy A, PR-AUC and ROC-AUC use. lgbm_if first scores the
+    rows with its forest, the one fitted on the training rows, then gives that
+    score to LightGBM as its last feature.
+    """
+    if name == "iforest":
+        return anomaly_score(model, df, columns)
+    if name == "lgbm_if":
+        forest, lgbm = model
+        with_score = df[columns].assign(**{IF_SCORE: anomaly_score(forest, df, columns)})
+        return lgbm.predict_proba(with_score)[:, 1]
+    return model.predict_proba(df[columns])[:, 1]
 
 
 def train_and_evaluate(cfg: dict, name: str) -> pd.DataFrame:
@@ -83,7 +120,7 @@ def train_and_evaluate(cfg: dict, name: str) -> pd.DataFrame:
     logger.info("fitted %s in %.0f s", name, time.perf_counter() - start)
     del train  # the fitted model holds everything still needed from it
 
-    scored = tune[EVAL_COLUMNS].assign(**{SCORE: model.predict_proba(tune[columns])[:, 1]})
+    scored = tune[EVAL_COLUMNS].assign(**{SCORE: score_rows(name, model, tune, columns)})
     del tune
     evaluation = cfg["evaluation"]
     results = budget_results(scored, evaluation["budgets"], evaluation["review_cost"])

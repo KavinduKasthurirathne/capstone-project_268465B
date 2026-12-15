@@ -7,7 +7,8 @@ import pytest
 
 from src.evaluation.metrics import budget_results, ranking_metrics
 from src.features.preprocess import fit_preprocessor, transform
-from src.models.train import MODELS, train_and_evaluate
+from src.models.iforest import anomaly_score
+from src.models.train import IF_SCORE, MODELS, fit_model, score_rows, train_and_evaluate
 from src.utils.config import load_config
 
 BUDGETS = [2, 5]
@@ -53,6 +54,7 @@ def make_cfg(tmp_path) -> dict:
         "split": {"gap_days": 2, "tune_blocks": [4]},
         "baseline": load_config()["baseline"],
         "lgbm": {**load_config()["lgbm"], "holdout_days": 3},
+        "iforest": load_config()["iforest"],
         "evaluation": {"budgets": BUDGETS, "review_cost": 5},
     }
 
@@ -72,7 +74,7 @@ def test_results_csv_matches_calling_the_metrics_directly(tmp_path, model):
     assert saved["k"].tolist() == BUDGETS
     assert (saved["model"] == model).all()
     assert (saved["window"] == "validation (block 4)").all()
-    # One score per tune row, all probabilities.
+    # One score per tune row, all in [0, 1]: probabilities, or the anomaly score, which lies in (0, 1] too.
     scores = pd.read_parquet(tmp_path / "processed" / f"scores_{model}.parquet")
     assert len(scores) == 90 and scores["day"].min() == 12
     assert scores["score"].between(0, 1).all()
@@ -109,3 +111,19 @@ def test_leakage_check_stops_the_run(tmp_path):
 def test_unknown_model_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="Unknown model"):
         train_and_evaluate(make_cfg(tmp_path), "random_forest")
+
+
+def test_lgbm_if_adds_the_iforest_score_as_its_last_feature(tmp_path):
+    cfg = make_cfg(tmp_path)
+    processed = tmp_path / "processed"
+    state = json.loads((processed / "state.json").read_text(encoding="utf-8"))
+    train, tune = pd.read_parquet(processed / "train.parquet"), pd.read_parquet(processed / "tune.parquet")
+    (forest, lgbm), columns = fit_model("lgbm_if", train, state, cfg)
+    assert lgbm.feature_name_ == state["features"] + [IF_SCORE]
+    # Its forest is the iforest model itself, fitted on the same training rows with the same seed,
+    # so on block 4 the extra feature equals the iforest model's score.
+    alone, alone_columns = fit_model("iforest", train, state, cfg)
+    np.testing.assert_array_equal(anomaly_score(forest, tune, columns), score_rows("iforest", alone, tune, alone_columns))
+    # And LightGBM really uses it: a different anomaly score gives different probabilities.
+    shuffled = tune[columns].assign(**{IF_SCORE: anomaly_score(forest, tune, columns)[::-1]})
+    assert not np.array_equal(lgbm.predict_proba(shuffled)[:, 1], score_rows("lgbm_if", (forest, lgbm), tune, columns))
