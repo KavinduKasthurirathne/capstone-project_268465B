@@ -5,7 +5,8 @@ import pytest
 
 from src.evaluation.metrics import budget_results, daily_card_metrics, ranking_metrics, summarise_card_days
 from src.evaluation.policy import top_k_per_day
-from src.evaluation.results import rq1_answer, room_table, with_interval, write_results
+from src.evaluation.results import (anomaly_answer, random_scores, rq1_answer, rq2_answer, room_table,
+                                    with_interval, write_results)
 
 BUDGETS = [2, 5]
 
@@ -20,10 +21,11 @@ def save_model(processed, reports, model: str, scored: pd.DataFrame) -> None:
 
 
 def make_cfg(tmp_path) -> dict:
-    """Score files and results tables for both models, and a config dict pointing at them.
+    """Score files and results tables for all four stage 3 models, and a config dict pointing at them.
 
-    8 days of 30 transactions on 12 cards, about 25% fraud. LightGBM's scores
-    follow the label more closely than the baseline's. The config has no
+    8 days of 30 transactions on 12 cards, about 25% fraud. The less noise, the
+    more closely a model's scores follow the label: LightGBM + anomaly score,
+    then LightGBM, the baseline, and the anomaly score alone. The config has no
     training tables and no model settings, so nothing could be refitted.
     """
     rng = np.random.default_rng(0)
@@ -39,7 +41,7 @@ def make_cfg(tmp_path) -> dict:
     processed, reports = tmp_path / "processed", tmp_path / "reports"
     processed.mkdir()
     reports.mkdir()
-    for model, noise in [("baseline", 1.0), ("lgbm", 0.3)]:
+    for model, noise in [("baseline", 1.0), ("lgbm", 0.3), ("lgbm_if", 0.25), ("iforest", 2.0)]:
         save_model(processed, reports, model, rows.assign(score=fraud + noise * rng.normal(size=n)))
     return {
         "seed": 42,
@@ -54,7 +56,7 @@ def make_cfg(tmp_path) -> dict:
 
 def test_values_equal_the_m2_results_and_the_file_is_written(tmp_path):
     cfg = make_cfg(tmp_path)
-    table = write_results(cfg, "validation")
+    table = write_results(cfg, "validation")["rq1"]
     for model in ["baseline", "lgbm"]:
         saved = pd.read_csv(tmp_path / "reports" / f"results_{model}.csv").set_index("k")
         for metric in ["precision_at_k", "recall_at_k", "savings"]:
@@ -92,10 +94,12 @@ def test_identical_models_differ_by_exactly_zero(tmp_path):
     cfg = make_cfg(tmp_path)
     baseline = pd.read_parquet(tmp_path / "processed" / "scores_baseline.parquet")
     save_model(tmp_path / "processed", tmp_path / "reports", "lgbm", baseline)
-    table = write_results(cfg, "validation")
-    assert (table[["difference", "difference_low", "difference_high"]] == 0).all().all()
-    assert not table["measurable"].any()
-    assert table["wilcoxon_p"].dropna().tolist() == [1.0, 1.0]
+    save_model(tmp_path / "processed", tmp_path / "reports", "lgbm_if", baseline)
+    tables = write_results(cfg, "validation")
+    for table in [tables["rq1"], tables["rq2"]]:
+        assert (table[["difference", "difference_low", "difference_high"]] == 0).all().all()
+        assert not table["measurable"].any()
+        assert table["wilcoxon_p"].dropna().tolist() == [1.0, 1.0]
 
 
 def test_score_file_without_uid_is_rejected(tmp_path):
@@ -141,3 +145,66 @@ def test_room_and_rq1_answer_worked_by_hand():
 def test_with_interval_uses_to_because_savings_have_commas():
     assert with_interval(0.5851, 0.5562, 0.6134, ".3f") == "0.585 [0.556 to 0.613]"
     assert with_interval(57132.4, -1000.0, 120000.0, "+,.0f") == "+57,132 [-1,000 to +120,000]"
+
+
+def test_rq2_values_equal_the_stage3_results_and_the_section_is_written(tmp_path):
+    cfg = make_cfg(tmp_path)
+    tables = write_results(cfg, "validation")
+    for name, model in [("rq2", "lgbm"), ("rq2", "lgbm_if"), ("anomaly", "iforest")]:
+        table = tables[name]
+        saved = pd.read_csv(tmp_path / "reports" / f"results_{model}.csv").set_index("k")
+        for metric in ["precision_at_k", "recall_at_k", "savings"]:
+            rows = table[table["metric"] == metric]
+            assert rows[model].tolist() == pytest.approx(saved.loc[BUDGETS, metric].tolist(), rel=1e-12)
+        for metric in ["roc_auc", "pr_auc"]:
+            assert table.loc[table["metric"] == metric, model].item() == pytest.approx(saved[metric].iloc[0])
+        assert table["wilcoxon_p"].notna().tolist() == (table["metric"] == "precision_at_k").tolist()
+    # LightGBM is the candidate in RQ1 and the reference in RQ2, with the same values and intervals.
+    for column in ["lgbm", "lgbm_low", "lgbm_high"]:
+        assert tables["rq2"][column].tolist() == tables["rq1"][column].tolist()
+    text = (tmp_path / "reports" / "m3_validation.md").read_text(encoding="utf-8")
+    assert "## RQ2: does an anomaly score add lift? (D17)" in text and "### The anomaly score alone" in text
+    assert "**Decision rule (M3 plan), rehearsed on block 4.** LightGBM + anomaly score - LightGBM precision@5" in text
+    assert "Isolation Forest - random ranking precision@5" in text
+
+
+def test_rq2_score_file_with_different_rows_is_rejected(tmp_path):
+    cfg = make_cfg(tmp_path)
+    scored = pd.read_parquet(tmp_path / "processed" / "scores_lgbm_if.parquet")
+    scored.loc[0, "isFraud"] = 1 - scored.loc[0, "isFraud"]
+    save_model(tmp_path / "processed", tmp_path / "reports", "lgbm_if", scored)  # its CSV matches its scores
+    with pytest.raises(ValueError, match="baseline and lgbm_if score files hold different rows"):
+        write_results(cfg, "validation")
+
+
+def test_random_ranking_is_seeded_changes_only_the_score_and_has_no_skill():
+    rng = np.random.default_rng(0)
+    n = 20_000
+    rows = pd.DataFrame({
+        "TransactionID": np.arange(1, n + 1),
+        "day": np.repeat(np.arange(10), n // 10),
+        "isFraud": (rng.random(n) < 0.1).astype("int8"),
+        "TransactionAmt": np.float32(100),
+        "score": 1.0,
+    })
+    first = random_scores(rows, seed=42)
+    pd.testing.assert_frame_equal(random_scores(rows, seed=42), first)
+    assert not first["score"].equals(random_scores(rows, seed=7)["score"])
+    pd.testing.assert_frame_equal(first.drop(columns="score"), rows.drop(columns="score"))
+    # No link to the label: ROC-AUC near 0.5 and precision@k near the 10% fraud rate.
+    assert ranking_metrics(first)["roc_auc"] == pytest.approx(0.5, abs=0.02)
+    assert budget_results(first, [200], review_cost=5)["precision_at_k"].item() == pytest.approx(0.1, abs=0.02)
+
+
+def test_rq2_and_anomaly_answers_worked_by_hand():
+    # hand_table gives every row the same interval for the difference.
+    above = rq2_answer(hand_table(0.1, 0.5), k=1)
+    assert ("LightGBM + anomaly score - LightGBM precision@1 = +0.300 [+0.100 to +0.500]: the interval is above 0, "
+            "so the anomaly score adds a measurable lift.") in above
+    assert "PR-AUC, the second measure: +0.1000 [+0.1000 to +0.5000], which is above 0." in above
+    assert "adds no measurable lift" in rq2_answer(hand_table(-0.1, 0.5), k=1)
+    assert "which includes 0" in rq2_answer(hand_table(-0.1, 0.5), k=1)
+    assert "makes LightGBM measurably worse" in rq2_answer(hand_table(-0.5, -0.1), k=1)
+    assert "ranks fraud better than chance" in anomaly_answer(hand_table(0.1, 0.5), k=1)
+    assert "ranks fraud no better than chance" in anomaly_answer(hand_table(-0.1, 0.5), k=1)
+    assert "ranks fraud worse than chance" in anomaly_answer(hand_table(-0.5, -0.1), k=1)

@@ -44,25 +44,29 @@ DECIMALS = {"roc_auc": ".4f", "pr_auc": ".4f", "precision_at_k": ".3f", "recall_
             "savings": ",.0f"}
 
 
-def load_inputs(cfg: dict) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+def load_inputs(cfg: dict, models: list[str] = MODELS) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
     """Read each model's results table and block-4 scores, and check they belong together.
 
-    Two checks stop the comparison rather than let it mix runs:
-    - both score files must hold the same block-4 rows with the same labels and
-      amounts, so the two models are judged on identical transactions;
+    models defaults to the two RQ1 models; the M3 results script also passes
+    the RQ2 models (step 12.3). Two checks stop the comparison rather than let
+    it mix runs:
+    - every score file must hold the same block-4 rows with the same labels and
+      amounts as the first, so the models are judged on identical transactions;
     - each model's scores must reproduce its results table. If they do not, one
-      of the two files is left over from an older run.
+      of the files is left over from an older run.
     """
     reports, processed = cfg["paths"]["reports_dir"], cfg["paths"]["processed_dir"]
     files, evaluation = cfg["files"], cfg["evaluation"]
-    results = {m: pd.read_csv(reports / files["results"].format(model=m)) for m in MODELS}
-    scores = {m: pd.read_parquet(processed / files["scores"].format(model=m)) for m in MODELS}
+    results = {m: pd.read_csv(reports / files["results"].format(model=m)) for m in models}
+    scores = {m: pd.read_parquet(processed / files["scores"].format(model=m)) for m in models}
 
     rows = [KEY, DAY, LABEL, AMOUNT]
-    if not scores[BASELINE][rows].equals(scores[IMPROVED][rows]):
-        raise ValueError("The two score files hold different rows; rerun stage 3 for both models")
+    for m in models[1:]:
+        if not scores[m][rows].equals(scores[models[0]][rows]):
+            raise ValueError(f"The {models[0]} and {m} score files hold different rows; "
+                             "rerun stage 3 for both models")
 
-    for m in MODELS:
+    for m in models:
         recomputed = budget_results(scores[m], evaluation["budgets"], evaluation["review_cost"])
         recomputed = recomputed.assign(**ranking_metrics(scores[m]))
         saved = results[m][recomputed.columns]
