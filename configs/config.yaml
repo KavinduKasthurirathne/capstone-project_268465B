@@ -60,6 +60,12 @@ lgbm:
   num_leaves: 31            # leaves per tree (LightGBM's default)
   n_jobs: -1                # threads: -1 = all logical cores. A fixed setting keeps the trees identical between runs on one machine
 
+# Isolation Forest anomaly score for RQ2 (src/models/iforest.py, D17). Fitted on training rows only, without labels.
+iforest:
+  n_estimators: 100         # trees in the forest (scikit-learn's default)
+  max_samples: 256          # rows drawn, without replacement, to grow each tree (the original paper's setting)
+  n_jobs: -1                # threads: -1 = all logical cores. The scores do not depend on it (tested), since each tree's seed is drawn first
+
 # Evaluation (src/evaluation/), from the PDD.
 evaluation:
   budgets: [30, 60, 100, 150]   # daily alert budgets k: how many alerts the analyst team can review per day
