@@ -25,6 +25,8 @@ files:
   scores: scores_{model}.parquet    # to processed_dir: block-4 scores, reused by the comparison in step 8.1
   # Written by src/evaluation/compare.py (step 8.1):
   comparison: m2_comparison.md      # to reports_dir: baseline vs LightGBM table on block 4; generated, so safe to rerun
+  # Written by src/evaluation/results.py (step 11.3):
+  validation_report: m3_validation.md  # to reports_dir: M3 validation results on block 4 with intervals; generated
 
 # Time split (src/data/split.py). Blocks are numbered from 1.
 split:
@@ -62,6 +64,15 @@ lgbm:
 evaluation:
   budgets: [30, 60, 100, 150]   # daily alert budgets k: how many alerts the analyst team can review per day
   review_cost: 5                # cost of reviewing one alert, in dollars like TransactionAmt (D6). Swept in Milestone 3.
+
+# Day-level bootstrap intervals and paired test (src/evaluation/stats.py, D18). The seed is the top-level seed.
+stats:
+  n_resamples: 2000             # resamples of the evaluation days, each drawing as many days as the window has
+  level: 0.95                   # share of the resampled values inside each interval (2.5% cut off each end)
+
+# Milestone 3 results with intervals (src/evaluation/results.py, step 11.3).
+results:
+  decision_k: 100               # the budget in the decision rules of the M3 plan; the other k are sensitivity
 
 # Baseline vs LightGBM comparison on block 4 (src/evaluation/compare.py, step 8.1).
 compare:

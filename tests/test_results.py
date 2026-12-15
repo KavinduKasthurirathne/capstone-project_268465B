@@ -1,0 +1,143 @@
+"""Tests for src/evaluation/results.py on tiny synthetic scores. Run with: pytest -q"""
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.evaluation.metrics import budget_results, daily_card_metrics, ranking_metrics, summarise_card_days
+from src.evaluation.policy import top_k_per_day
+from src.evaluation.results import rq1_answer, room_table, with_interval, write_results
+
+BUDGETS = [2, 5]
+
+
+def save_model(processed, reports, model: str, scored: pd.DataFrame) -> None:
+    """Save one model's scores and results table the way stage 3 does."""
+    scored.to_parquet(processed / f"scores_{model}.parquet", index=False)
+    results = budget_results(scored, BUDGETS, review_cost=5).assign(**ranking_metrics(scored))
+    results.insert(0, "window", "validation (block 4)")
+    results.insert(0, "model", model)
+    results.to_csv(reports / f"results_{model}.csv", index=False)
+
+
+def make_cfg(tmp_path) -> dict:
+    """Score files and results tables for both models, and a config dict pointing at them.
+
+    8 days of 30 transactions on 12 cards, about 25% fraud. LightGBM's scores
+    follow the label more closely than the baseline's. The config has no
+    training tables and no model settings, so nothing could be refitted.
+    """
+    rng = np.random.default_rng(0)
+    n = 240
+    fraud = (rng.random(n) < 0.25).astype("int8")
+    rows = pd.DataFrame({
+        "TransactionID": np.arange(1, n + 1),
+        "day": np.repeat(np.arange(90, 98), 30),
+        "isFraud": fraud,
+        "TransactionAmt": rng.uniform(5, 500, size=n).astype("float32"),
+        "uid": pd.Series(rng.choice([f"card{i}" for i in range(12)], size=n), dtype="category"),
+    })
+    processed, reports = tmp_path / "processed", tmp_path / "reports"
+    processed.mkdir()
+    reports.mkdir()
+    for model, noise in [("baseline", 1.0), ("lgbm", 0.3)]:
+        save_model(processed, reports, model, rows.assign(score=fraud + noise * rng.normal(size=n)))
+    return {
+        "seed": 42,
+        "paths": {"processed_dir": processed, "reports_dir": reports},
+        "files": {"results": "results_{model}.csv", "scores": "scores_{model}.parquet",
+                  "validation_report": "m3_validation.md"},
+        "evaluation": {"budgets": BUDGETS, "review_cost": 5},
+        "stats": {"n_resamples": 50, "level": 0.95},
+        "results": {"decision_k": 5},
+    }
+
+
+def test_values_equal_the_m2_results_and_the_file_is_written(tmp_path):
+    cfg = make_cfg(tmp_path)
+    table = write_results(cfg, "validation")
+    for model in ["baseline", "lgbm"]:
+        saved = pd.read_csv(tmp_path / "reports" / f"results_{model}.csv").set_index("k")
+        for metric in ["precision_at_k", "recall_at_k", "savings"]:
+            rows = table[table["metric"] == metric]
+            assert rows[model].tolist() == pytest.approx(saved.loc[BUDGETS, metric].tolist(), rel=1e-12)
+        for metric in ["roc_auc", "pr_auc"]:
+            assert table.loc[table["metric"] == metric, model].item() == pytest.approx(saved[metric].iloc[0])
+        # Card level: the same as calling step 11.1's functions directly.
+        scored = pd.read_parquet(tmp_path / "processed" / f"scores_{model}.parquet")
+        for k in BUDGETS:
+            direct = summarise_card_days(daily_card_metrics(scored, top_k_per_day(scored, k)))
+            row = table[(table["metric"] == "card_precision_at_k") & (table["k"] == k)]
+            assert row[model].item() == direct["card_precision_at_k"]
+    # Wilcoxon p is given on the precision@k rows only (D18).
+    assert table["wilcoxon_p"].notna().tolist() == (table["metric"] == "precision_at_k").tolist()
+    text = (tmp_path / "reports" / "m3_validation.md").read_text(encoding="utf-8")
+    assert "## RQ1: LightGBM vs the logistic baseline" in text and "## Card level (D19)" in text
+    assert "days 90-97" in text and "50 resamples of the 8 days, seed 42" in text
+    assert "**Decision rule (M3 plan), rehearsed on block 4.** LightGBM - baseline precision@5" in text
+
+
+def test_second_run_is_byte_identical_and_reads_saved_files_only(tmp_path):
+    cfg = make_cfg(tmp_path)
+    processed = tmp_path / "processed"
+    inputs = {path.name: path.read_bytes() for path in processed.iterdir()}
+    write_results(cfg, "validation")
+    first = (tmp_path / "reports" / "m3_validation.md").read_bytes()
+    write_results(cfg, "validation")
+    assert (tmp_path / "reports" / "m3_validation.md").read_bytes() == first
+    # The score files are only read: none changed and none was added.
+    assert {path.name: path.read_bytes() for path in processed.iterdir()} == inputs
+
+
+def test_identical_models_differ_by_exactly_zero(tmp_path):
+    cfg = make_cfg(tmp_path)
+    baseline = pd.read_parquet(tmp_path / "processed" / "scores_baseline.parquet")
+    save_model(tmp_path / "processed", tmp_path / "reports", "lgbm", baseline)
+    table = write_results(cfg, "validation")
+    assert (table[["difference", "difference_low", "difference_high"]] == 0).all().all()
+    assert not table["measurable"].any()
+    assert table["wilcoxon_p"].dropna().tolist() == [1.0, 1.0]
+
+
+def test_score_file_without_uid_is_rejected(tmp_path):
+    cfg = make_cfg(tmp_path)
+    path = tmp_path / "processed" / "scores_lgbm.parquet"
+    pd.read_parquet(path).drop(columns="uid").to_parquet(path, index=False)
+    with pytest.raises(ValueError, match="no uid column"):
+        write_results(cfg, "validation")
+
+
+def hand_table(low: float, high: float) -> pd.DataFrame:
+    """ROC-AUC, PR-AUC and precision@k at k = 1 and 2 for the worked example below."""
+    table = pd.DataFrame({
+        "metric": ["roc_auc", "pr_auc", "precision_at_k", "precision_at_k"],
+        "k": pd.array([pd.NA, pd.NA, 1, 2], dtype="Int64"),
+        "baseline": [0.8, 0.4, 0.5, 0.25],
+        "lgbm": [0.9, 0.5, 0.8, 0.45],
+    })
+    table["difference"] = table["lgbm"] - table["baseline"]
+    table["difference_low"], table["difference_high"] = low, high
+    return table
+
+
+def test_room_and_rq1_answer_worked_by_hand():
+    # Share of room = difference / (perfect - baseline):
+    #   ROC-AUC 0.1 / (1 - 0.8) = 50%; PR-AUC 0.1 / (1 - 0.4) = 16.7%;
+    #   precision@1 0.3 / (1 - 0.5) = 60%; precision@2 0.2 / (0.75 - 0.25) = 40%.
+    perfect = pd.DataFrame({"k": [1, 2], "precision_at_k": [1.0, 0.75]})
+    room = room_table(hand_table(0.1, 0.5), perfect)
+    assert room["perfect"].tolist() == [1.0, 1.0, 1.0, 0.75]
+    assert room["share_of_room"].tolist() == pytest.approx([0.5, 1 / 6, 0.6, 0.4])
+    assert room["relative_change"].tolist() == pytest.approx([0.125, 0.25, 0.6, 0.8])
+    # ROC-AUC's 50% is inside the precision@k range 40% to 60%, so the gap "matches".
+    answer = rq1_answer(hand_table(0.1, 0.5), room, k=1)
+    assert "precision@1 = +0.300 [+0.100 to +0.500]: the interval is above 0, so LightGBM is better" in answer
+    assert "ROC-AUC closes 50.0%" in answer and "40.0% to 60.0%" in answer and "gap matches" in answer
+    assert "neither is better" in rq1_answer(hand_table(-0.1, 0.5), room, k=1)
+    assert "the baseline is better" in rq1_answer(hand_table(-0.5, -0.1), room, k=1)
+    outside = room.assign(share_of_room=[0.9, 1 / 6, 0.6, 0.4])
+    assert "does not match" in rq1_answer(hand_table(0.1, 0.5), outside, k=1)
+
+
+def test_with_interval_uses_to_because_savings_have_commas():
+    assert with_interval(0.5851, 0.5562, 0.6134, ".3f") == "0.585 [0.556 to 0.613]"
+    assert with_interval(57132.4, -1000.0, 120000.0, "+,.0f") == "+57,132 [-1,000 to +120,000]"
