@@ -32,6 +32,11 @@ split:
   gap_days: 7               # label delay: training rows end this many days before an evaluation window
   train_blocks: [1, 2, 3]
   tune_blocks: [4]          # Milestone 2 validation. Blocks 5-6 are the final test, used only in Milestone 3.
+  test_blocks: [5, 6]       # the final test: src.data.split.load_blocks refuses them while final_test.unlocked is false (D12)
+
+# Final test lock (D12). Changed only by the author, at step 15.2, after tagging m3-freeze.
+final_test:
+  unlocked: false           # only a YAML true (unquoted) opens blocks 5-6; anything else keeps them locked
 
 # Preprocessing (src/features/preprocess.py), fitted on training rows only.
 preprocess:

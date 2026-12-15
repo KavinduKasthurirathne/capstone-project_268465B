@@ -5,7 +5,7 @@ The tables have no isFraud column, which shows the split never uses labels.
 import pandas as pd
 import pytest
 
-from src.data.split import SECONDS_PER_DAY, add_blocks, check_no_leak, time_split
+from src.data.split import SECONDS_PER_DAY, add_blocks, check_no_leak, load_blocks, time_split
 
 START = 86_400  # the real data also starts at TransactionDT = 86400
 
@@ -70,3 +70,50 @@ def test_row_order_does_not_change_day_or_block():
     in_order = add_blocks(df, 30).set_index("TransactionID")[["day", "block"]]
     shuffled = add_blocks(df.sample(frac=1, random_state=0), 30).set_index("TransactionID")
     pd.testing.assert_frame_equal(shuffled[["day", "block"]].sort_index(), in_order)
+
+
+def locked_cfg(tmp_path, unlocked=False) -> dict:
+    """Save six 3-day blocks (one row a day, days 0-17) as the blocked parquet and
+    return a config pointing at it, with blocks 5-6 as the final test."""
+    add_blocks(one_row_per_day(18), block_days=3).to_parquet(tmp_path / "blocked.parquet", index=False)
+    return {
+        "paths": {"interim_dir": tmp_path},
+        "files": {"blocked": "blocked.parquet"},
+        "split": {"test_blocks": [5, 6]},
+        "final_test": {"unlocked": unlocked},
+    }
+
+
+@pytest.mark.parametrize("blocks", [[5], [6], [4, 5]])
+def test_locked_test_blocks_raise(tmp_path, blocks):
+    with pytest.raises(ValueError, match="locked"):
+        load_blocks(locked_cfg(tmp_path), blocks)
+
+
+def test_lock_is_checked_before_the_file_is_opened(tmp_path):
+    # The file does not exist, yet the error is the lock, not FileNotFoundError:
+    # the request is refused before anything is read.
+    cfg = locked_cfg(tmp_path)
+    cfg["files"]["blocked"] = "missing.parquet"
+    with pytest.raises(ValueError, match="locked"):
+        load_blocks(cfg, [5])
+
+
+def test_text_true_does_not_unlock(tmp_path):
+    # "true" in quotes is text in YAML, not a yes: a typo must not open the final test.
+    with pytest.raises(ValueError, match="locked"):
+        load_blocks(locked_cfg(tmp_path, unlocked="true"), [5])
+
+
+def test_allowed_blocks_load_exactly_their_rows(tmp_path):
+    cfg = locked_cfg(tmp_path)
+    out = load_blocks(cfg, [1, 2, 3, 4])
+    assert out["day"].tolist() == list(range(12))
+    # The same rows as reading the whole file and keeping blocks 1-4 by hand.
+    everything = pd.read_parquet(tmp_path / "blocked.parquet")
+    pd.testing.assert_frame_equal(out, everything[everything["block"] <= 4])
+
+
+def test_unlocking_is_the_only_way_to_read_test_blocks(tmp_path):
+    out = load_blocks(locked_cfg(tmp_path, unlocked=True), [5, 6])
+    assert out["day"].tolist() == list(range(12, 18))

@@ -4,6 +4,9 @@ A fraud model is always used on transactions that happen after the ones it
 learned from, so it must be tested the same way. Rows are never split at random.
 The gap reflects label delay: fraud is confirmed days after a transaction, so
 the newest labels would not yet be known when the model is trained.
+
+Blocks are read back from disk only through load_blocks, which keeps the final
+test blocks locked until the final test (decision D12).
 """
 from __future__ import annotations
 
@@ -27,6 +30,26 @@ def add_blocks(df: pd.DataFrame, block_days: int) -> pd.DataFrame:
     full_blocks = (day.max() + 1) // block_days
     keep = block <= full_blocks
     return df[keep].assign(day=day[keep], block=block[keep])
+
+
+def load_blocks(cfg: dict, blocks: list[int]) -> pd.DataFrame:
+    """Read the given blocks from the blocked parquet, refusing locked test blocks (D12).
+
+    Every stage reads blocks through here, so this one check guards the final
+    test: while final_test.unlocked is not true in config, asking for any block
+    in split.test_blocks raises an error. The check comes before the file is
+    opened, so not a single row of those blocks is read. Only YAML's true
+    unlocks; a typo such as "true" in quotes is text and keeps the lock on.
+
+    Only the blocks asked for are read from disk (a parquet filter), so the
+    rest of the table is never loaded into memory.
+    """
+    locked = sorted(set(blocks) & set(cfg["split"]["test_blocks"]))
+    if locked and cfg["final_test"]["unlocked"] is not True:
+        raise ValueError(f"Blocks {locked} are the final test and stay locked until step 15.2 "
+                         "(final_test.unlocked is not true in config)")
+    return pd.read_parquet(cfg["paths"]["interim_dir"] / cfg["files"]["blocked"],
+                           filters=[("block", "in", blocks)])
 
 
 def time_split(df: pd.DataFrame, train_blocks: list[int], eval_blocks: list[int],

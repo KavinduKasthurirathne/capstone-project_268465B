@@ -5,7 +5,7 @@ Evaluating fraud detection models by daily alert budget, monetary savings and pe
 **CS5998 Capstone Project** | Master of Data Science & Artificial Intelligence
 **Author:** K.K.I. Kasthurirathne (268465B)
 **Supervisor:** Dr. Sandareka Wickramanayake
-**Status:** Milestone 2 (Technical Checkpoint) in progress
+**Status:** Milestone 3 (Final Submission) in progress: see the [Milestone 3 plan](docs/M3_PLAN.md)
 
 ---
 
@@ -81,7 +81,7 @@ This project builds a complete fraud detection pipeline and evaluates it the way
 ## Milestones
 
 - [x] **Milestone 1** (Week 4, 25%) Project Definition
-- [ ] **Milestone 2** (Week 8, 25%) Technical Checkpoint: preprocessing, EDA, baseline + improved model, architecture diagram, demo video
+- [x] **Milestone 2** (Week 8, 25%) Technical Checkpoint: preprocessing, EDA, baseline + improved model, architecture diagram, demo video
 - [ ] **Milestone 3** (Week 12, 50%) Final report, code, reproducibility checklist
 
 ---

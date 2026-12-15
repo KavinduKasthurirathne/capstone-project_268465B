@@ -2,8 +2,8 @@
 
 Run with: python -m src.features.build_features
 
-Only blocks 1-4 are read from the blocked parquet, so rows from the final test
-blocks 5-6 are never loaded in Milestone 2. Then:
+Only blocks 1-4 are read, through the locked loader in src/data/split.py (D12),
+so rows from the final test blocks 5-6 are never loaded. Then:
 1. the engineered features are added to blocks 1-4 together, because card
    history needs each card's earlier rows (decision D7);
 2. the rows are split by time with the 7-day gap, and the split is checked;
@@ -23,7 +23,7 @@ import pandas as pd
 
 from src.data.load import megabytes
 from src.data.make_dataset import save_parquet
-from src.data.split import check_no_leak, time_split
+from src.data.split import check_no_leak, load_blocks, time_split
 from src.features.engineer import add_card_history, add_time_amount_features, add_uid
 from src.features.preprocess import fit_preprocessor, transform
 from src.utils.config import load_config, set_seed
@@ -49,8 +49,7 @@ def build_features(cfg: dict) -> tuple[Path, Path, Path]:
     """
     split = cfg["split"]
     blocks = split["train_blocks"] + split["tune_blocks"]
-    df = pd.read_parquet(cfg["paths"]["interim_dir"] / cfg["files"]["blocked"],
-                         filters=[("block", "in", blocks)])
+    df = load_blocks(cfg, blocks)
     logger.info("read blocks %s: %d rows x %d columns, %.0f MB",
                 blocks, len(df), df.shape[1], megabytes(df))
 

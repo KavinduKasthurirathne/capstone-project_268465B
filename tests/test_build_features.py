@@ -3,6 +3,7 @@ import json
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.data.split import SECONDS_PER_DAY, add_blocks, check_no_leak
 from src.features.build_features import build_features
@@ -15,8 +16,9 @@ def make_cfg(tmp_path) -> dict:
 
     Two transactions a day (cards 1000 and 2000) on days 0-11. With 3-day blocks:
     block 1 = days 0-2, block 2 = days 3-5, block 3 = days 6-8 (tune), and block 4
-    = days 9-11 stands in for the final test blocks. Train on blocks 1-2 with a
-    1-day gap: days 0-4. Block 4 is the only place the colour "secret" appears.
+    = days 9-11 stands in for the final test blocks, locked as in config. Train on
+    blocks 1-2 with a 1-day gap: days 0-4. Block 4 is the only place the colour
+    "secret" appears.
     """
     days = np.repeat(np.arange(12), 2)
     n = len(days)
@@ -39,7 +41,9 @@ def make_cfg(tmp_path) -> dict:
         "paths": {"interim_dir": interim_dir, "processed_dir": tmp_path / "processed"},
         "files": {"blocked": "blocked.parquet", "train_features": "train.parquet",
                   "tune_features": "tune.parquet", "preprocess_state": "state.json"},
-        "split": {"block_days": 3, "gap_days": 1, "train_blocks": [1, 2], "tune_blocks": [3]},
+        "split": {"block_days": 3, "gap_days": 1, "train_blocks": [1, 2], "tune_blocks": [3],
+                  "test_blocks": [4]},
+        "final_test": {"unlocked": False},
         "preprocess": {"max_missing": 0.95},
     }
 
@@ -65,6 +69,16 @@ def test_final_test_block_never_reaches_the_outputs(tmp_path):
         assert table["block"].max() <= 3
         assert "secret" not in table["color"].cat.categories  # not even in the category list
     assert "secret" not in state["freq"]["color"]
+
+
+def test_stage_2_reads_through_the_lock(tmp_path):
+    # Asked to use the locked block, stage 2 stops before writing anything. If it
+    # read the parquet itself instead of through load_blocks, this would not raise.
+    cfg = make_cfg(tmp_path)
+    cfg["split"]["tune_blocks"] = [4]
+    with pytest.raises(ValueError, match="locked"):
+        build_features(cfg)
+    assert not (tmp_path / "processed").exists()
 
 
 def test_features_fitted_on_training_rows_and_history_carried_over(tmp_path):
