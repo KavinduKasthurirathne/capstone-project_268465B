@@ -33,6 +33,7 @@ def make_cfg(tmp_path) -> dict:
         "day": day,
         "isFraud": fraud.astype("int8"),
         "TransactionAmt": rng.uniform(5, 500, size=n).astype("float32"),
+        "uid": pd.Series(rng.choice(["c1", "c2", "c3", "c4"], size=n), dtype="category"),  # proxy card ID (D3)
         "x": x.astype("float32"),
         "color": pd.Series(rng.choice(["red", "blue", None], size=n), dtype="category"),
     })
@@ -75,6 +76,9 @@ def test_results_csv_matches_calling_the_metrics_directly(tmp_path, model):
     scores = pd.read_parquet(tmp_path / "processed" / f"scores_{model}.parquet")
     assert len(scores) == 90 and scores["day"].min() == 12
     assert scores["score"].between(0, 1).all()
+    # The score file keeps each row's card ID, for the card-level metrics (D19).
+    tune = pd.read_parquet(tmp_path / "processed" / "tune.parquet")
+    assert scores["uid"].astype(str).tolist() == tune["uid"].astype(str).tolist()
     # The same numbers as calling steps 5.1-5.3 directly on the saved scores.
     expected = budget_results(scores, BUDGETS, review_cost=5).assign(**ranking_metrics(scores))
     pd.testing.assert_frame_equal(saved[expected.columns], expected, check_dtype=False)

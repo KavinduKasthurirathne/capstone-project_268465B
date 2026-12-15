@@ -2,8 +2,9 @@
 
 The team cares about two things each day: how many of the alerts it reviewed
 were fraud (precision@k), and how much of that day's fraud it caught
-(recall@k), plus what that was worth in money (savings). Everything here is at
-transaction level; card-level metrics are Milestone 3.
+(recall@k), plus what that was worth in money (savings). These are counted at
+transaction level, and again at card level (D19), where several alerts on one
+compromised card count as one card.
 
 The daily functions take the alerts as a True/False column instead of a budget
 k, so they score any policy's alerts: Policy A now, Policies B and C in
@@ -18,6 +19,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from src.evaluation.policy import DAY, SCORE, top_k_per_day
 from src.features.engineer import AMOUNT
 from src.features.preprocess import LABEL
+
+UID = "uid"  # the proxy card ID column from stage 2 (D3); a column name, not a setting
 
 
 def daily_metrics(df: pd.DataFrame, alerts: pd.Series, review_cost: float) -> pd.DataFrame:
@@ -62,6 +65,60 @@ def summarise_days(daily: pd.DataFrame) -> dict:
         "frauds": int(daily["frauds"].sum()),
         "caught": int(daily["caught"].sum()),
         "savings": float(daily["savings"].sum()),
+    }
+
+
+def daily_card_metrics(df: pd.DataFrame, alerts: pd.Series) -> pd.DataFrame:
+    """One row per day, counting distinct cards (uid) instead of transactions (D19).
+
+    Alerts are still sent per transaction; this only changes how they are
+    counted. Each card is looked at once per day: it is alerted if any of its
+    transactions that day got an alert, a fraud card if any was fraud, and
+    caught if any ALERTED transaction was fraud. So three alerted frauds on one
+    card count as one caught card, and a card alerted only on a genuine
+    transaction while its fraud was missed is a wrong card alert.
+
+    card precision = caught cards / alerted cards
+    card recall    = caught cards / fraud cards (0 / 0 gives NaN on a day with no fraud)
+
+    A card alerted on two days counts on both days, as it takes a slot in two
+    analyst shifts. A missing uid raises an error, because a card cannot be
+    counted without one.
+    """
+    if df[UID].isna().any():
+        raise ValueError("Missing uid: every transaction needs a card ID to be counted by card")
+    fraud = df[LABEL] == 1
+    per_row = pd.DataFrame({
+        DAY: df[DAY],
+        UID: df[UID],
+        "alerted_cards": alerts,
+        "fraud_cards": fraud,
+        "cards_caught": alerts & fraud,
+    })
+    # One row per (day, card): True if any of the card's transactions that day is True.
+    per_card = per_row.groupby([DAY, UID], observed=True).any()
+    daily = per_card.groupby(level=DAY).sum()
+    daily.insert(0, "alerts", per_row.groupby(DAY)["alerted_cards"].sum())
+    daily["card_precision"] = daily["cards_caught"] / daily["alerted_cards"]
+    daily["card_recall"] = daily["cards_caught"] / daily["fraud_cards"]
+    return daily
+
+
+def summarise_card_days(daily: pd.DataFrame) -> dict:
+    """Mean daily card precision@k and recall@k (as D9), totals in card-days, and
+    alerts per alerted card.
+
+    alerts_per_card = all alerts / all alerted cards. Above 1, some cards got
+    several alerts on one day; that is how much transaction-level precision
+    can come from one compromised card filling several slots.
+    """
+    return {
+        "card_precision_at_k": float(daily["card_precision"].mean()),
+        "card_recall_at_k": float(daily["card_recall"].mean()),
+        "alerted_cards": int(daily["alerted_cards"].sum()),
+        "fraud_cards": int(daily["fraud_cards"].sum()),
+        "cards_caught": int(daily["cards_caught"].sum()),
+        "alerts_per_card": float(daily["alerts"].sum() / daily["alerted_cards"].sum()),
     }
 
 

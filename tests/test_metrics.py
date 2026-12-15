@@ -3,7 +3,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.evaluation.metrics import budget_results, daily_metrics, ranking_metrics, summarise_days
+from src.evaluation.metrics import (budget_results, daily_card_metrics, daily_metrics, ranking_metrics,
+                                    summarise_card_days, summarise_days)
 from src.evaluation.policy import top_k_per_day
 from src.utils.config import load_config
 
@@ -143,3 +144,81 @@ def test_budget_results_has_one_row_per_k_matching_direct_calls():
     for k in ev["budgets"]:
         direct = summarise_days(daily_metrics(df, top_k_per_day(df, k), ev["review_cost"]))
         assert table.set_index("k").loc[k].to_dict() == pytest.approx(direct)
+
+
+def card_toy() -> tuple[pd.DataFrame, pd.Series]:
+    """Two days, six cards (A-F), worked by hand in the test below."""
+    df = pd.DataFrame({
+        "TransactionID": range(1, 12),
+        "day": [0] * 7 + [1] * 4,
+        "uid": pd.Series(list("AAABBCD") + list("AEFF"), dtype="category"),  # as in the score files
+        "isFraud": [1, 1, 1, 0, 1, 0, 1] + [0, 1, 1, 0],
+        "TransactionAmt": np.float32(10),
+    })
+    alerts = pd.Series([True, True, True, True, False, False, False] + [True, True, True, False])
+    return df, alerts
+
+
+def test_card_metrics_worked_by_hand():
+    # Day 0: card A has three frauds, all alerted. Card B: its genuine row is
+    #   alerted but its fraud is missed. Card C: genuine, no alert. Card D: fraud, no alert.
+    #   Alerted cards {A, B} = 2, fraud cards {A, B, D} = 3, caught {A} = 1.
+    #   card precision 1/2, card recall 1/3 (transaction level: 3/4 and 3/5).
+    # Day 1: card A again, a genuine alert. Cards E and F: a fraud each, alerted
+    #   (F's genuine row is not). Alerted {A, E, F} = 3, fraud cards {E, F} = 2, caught {E, F} = 2.
+    #   card precision 2/3, card recall 2/2.
+    df, alerts = card_toy()
+    daily = daily_card_metrics(df, alerts)
+    assert daily["alerts"].tolist() == [4, 3]
+    assert daily["alerted_cards"].tolist() == [2, 3]
+    assert daily["fraud_cards"].tolist() == [3, 2]
+    assert daily["cards_caught"].tolist() == [1, 2]
+    assert daily["card_precision"].tolist() == pytest.approx([1 / 2, 2 / 3])
+    assert daily["card_recall"].tolist() == pytest.approx([1 / 3, 1.0])
+    # Means over days: (1/2 + 2/3) / 2 = 7/12 and (1/3 + 1) / 2 = 2/3. 7 alerts on 5 alerted cards.
+    assert summarise_card_days(daily) == pytest.approx({
+        "card_precision_at_k": 7 / 12, "card_recall_at_k": 2 / 3, "alerted_cards": 5,
+        "fraud_cards": 5, "cards_caught": 3, "alerts_per_card": 7 / 5})
+    # The same alerts at transaction level count card A's three frauds three times.
+    assert daily_metrics(df, alerts, review_cost=5)["precision"].tolist() == [3 / 4, 2 / 3]
+
+
+def test_one_transaction_per_card_gives_transaction_level_numbers():
+    rng = np.random.default_rng(0)
+    n = 300  # 3 days of 100 rows, every row its own card
+    df = pd.DataFrame({
+        "TransactionID": np.arange(n),
+        "day": np.repeat([0, 1, 2], 100),
+        "uid": pd.Series(np.arange(n).astype(str), dtype="category"),
+        "isFraud": (rng.random(n) < 0.1).astype("int64"),
+        "TransactionAmt": np.float32(10),
+        "score": rng.random(n),
+    })
+    alerts = top_k_per_day(df, k=10)
+    cards = daily_card_metrics(df, alerts)
+    rows = daily_metrics(df, alerts, review_cost=5)
+    assert cards["card_precision"].tolist() == rows["precision"].tolist()
+    assert cards["card_recall"].tolist() == rows["recall"].tolist()
+    assert summarise_card_days(cards)["alerts_per_card"] == 1.0
+
+
+def test_day_without_fraud_card_is_left_out_of_mean_card_recall():
+    df = pd.DataFrame({
+        "TransactionID": [1, 2, 3, 4],
+        "day": [0, 0, 1, 1],
+        "uid": ["A", "B", "A", "B"],
+        "isFraud": [1, 0, 0, 0],  # day 1 has no fraud
+        "TransactionAmt": np.float32(10),
+    })
+    daily = daily_card_metrics(df, pd.Series([True, False, True, False]))
+    assert np.isnan(daily.loc[1, "card_recall"])
+    assert daily.loc[1, "card_precision"] == 0.0
+    assert summarise_card_days(daily)["card_recall_at_k"] == 1.0  # day 0 alone
+
+
+def test_missing_uid_is_rejected():
+    df, alerts = card_toy()
+    df["uid"] = df["uid"].astype(object)
+    df.loc[0, "uid"] = None
+    with pytest.raises(ValueError, match="Missing uid"):
+        daily_card_metrics(df, alerts)

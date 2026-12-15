@@ -22,7 +22,7 @@ import pandas as pd
 from src.data.load import KEY
 from src.data.make_dataset import save_parquet
 from src.data.split import check_no_leak
-from src.evaluation.metrics import budget_results, ranking_metrics
+from src.evaluation.metrics import UID, budget_results, ranking_metrics
 from src.evaluation.policy import DAY, SCORE
 from src.features.engineer import AMOUNT
 from src.features.preprocess import LABEL
@@ -33,8 +33,9 @@ from src.utils.config import load_config, set_seed
 logger = logging.getLogger(__name__)
 
 MODELS = ["baseline", "lgbm"]
-# Besides the score, the policy and metrics need the ID (tie-break), day, label and raw amount.
-EVAL_COLUMNS = [KEY, DAY, LABEL, AMOUNT]
+# Besides the score, the policy and metrics need the ID (tie-break), day, label and raw amount,
+# and the card-level metrics (D19) need the proxy card ID. None of these is a model input.
+EVAL_COLUMNS = [KEY, DAY, LABEL, AMOUNT, UID]
 
 
 def fit_model(name: str, train: pd.DataFrame, state: dict, cfg: dict) -> tuple[object, list[str]]:
