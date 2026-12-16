@@ -27,6 +27,8 @@ files:
   comparison: m2_comparison.md      # to reports_dir: baseline vs LightGBM table on block 4; generated, so safe to rerun
   # Written by src/evaluation/results.py (step 11.3):
   validation_report: m3_validation.md  # to reports_dir: M3 validation results on block 4 with intervals; generated
+  # Written by src/models/calibrate.py (step 13.1):
+  calibrator: calibrator.json       # to processed_dir: Platt slope and intercept, reused by Policies B and C and the dashboard
 
 # Time split (src/data/split.py). Blocks are numbered from 1.
 split:
@@ -65,6 +67,12 @@ iforest:
   n_estimators: 100         # trees in the forest (scikit-learn's default)
   max_samples: 256          # rows drawn, without replacement, to grow each tree (the original paper's setting)
   n_jobs: -1                # threads: -1 = all logical cores. The scores do not depend on it (tested), since each tree's seed is drawn first
+
+# Platt calibration for Policies B and C (src/models/calibrate.py, D14). Fitted on block-4 days before
+# block 5's first day minus split.gap_days (days 90-112), so its labels end 7 days before block 5. Days 113-119 check it.
+calibration:
+  model: lgbm               # the stage 3 model whose block-4 scores are calibrated; RQ3 uses the M2 LightGBM (D15)
+  bins: 10                  # equal-width bins of calibrated p in the reliability table
 
 # Evaluation (src/evaluation/), from the PDD.
 evaluation:
