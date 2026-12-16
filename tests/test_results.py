@@ -1,12 +1,17 @@
 """Tests for src/evaluation/results.py on tiny synthetic scores. Run with: pytest -q"""
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.special import expit
 
-from src.evaluation.metrics import budget_results, daily_card_metrics, ranking_metrics, summarise_card_days
-from src.evaluation.policy import top_k_per_day
-from src.evaluation.results import (anomaly_answer, random_scores, rq1_answer, rq2_answer, room_table,
+from src.evaluation.metrics import (budget_results, daily_card_metrics, daily_metrics, ranking_metrics,
+                                    summarise_card_days, summarise_days)
+from src.evaluation.policy import flag_expected_loss, top_k_expected_loss, top_k_per_day
+from src.evaluation.results import (anomaly_answer, random_scores, rq1_answer, rq2_answer, rq3_answer, room_table,
                                     with_interval, write_results)
+from src.models.calibrate import calibrate, run_calibration
 
 BUDGETS = [2, 5]
 
@@ -25,8 +30,14 @@ def make_cfg(tmp_path) -> dict:
 
     8 days of 30 transactions on 12 cards, about 25% fraud. The less noise, the
     more closely a model's scores follow the label: LightGBM + anomaly score,
-    then LightGBM, the baseline, and the anomaly score alone. The config has no
-    training tables and no model settings, so nothing could be refitted.
+    then LightGBM, the baseline, and the anomaly score alone. Scores are put
+    through expit so they lie in (0, 1) like probabilities, which the
+    calibrator needs; that keeps their order. The config has no training
+    tables and no model settings, so nothing could be refitted.
+
+    Block 4 is days 75-99 here (blocks of 25 days) with a 4-day gap, so the
+    calibrator is fitted on days 90-95 and checked on days 96-97. It is fitted
+    and saved by step 13.1's own entry point.
     """
     rng = np.random.default_rng(0)
     n = 240
@@ -42,16 +53,21 @@ def make_cfg(tmp_path) -> dict:
     processed.mkdir()
     reports.mkdir()
     for model, noise in [("baseline", 1.0), ("lgbm", 0.3), ("lgbm_if", 0.25), ("iforest", 2.0)]:
-        save_model(processed, reports, model, rows.assign(score=fraud + noise * rng.normal(size=n)))
-    return {
+        save_model(processed, reports, model, rows.assign(score=expit(fraud + noise * rng.normal(size=n))))
+    cfg = {
         "seed": 42,
-        "paths": {"processed_dir": processed, "reports_dir": reports},
+        "paths": {"processed_dir": processed, "reports_dir": reports, "figures_dir": reports / "figures"},
         "files": {"results": "results_{model}.csv", "scores": "scores_{model}.parquet",
-                  "validation_report": "m3_validation.md"},
-        "evaluation": {"budgets": BUDGETS, "review_cost": 5},
+                  "validation_report": "m3_validation.md", "calibrator": "calibrator.json"},
+        "split": {"tune_blocks": [4], "block_days": 25, "gap_days": 4},
+        "calibration": {"model": "lgbm", "bins": 10},
+        "evaluation": {"budgets": BUDGETS, "review_cost": 5, "friction_cost": 0,
+                       "review_costs": [2, 5], "friction_costs": [0, 20]},
         "stats": {"n_resamples": 50, "level": 0.95},
-        "results": {"decision_k": 5},
+        "results": {"decision_k": 5, "figures": {"validation": {"policies": "m3_val_policies.png"}}},
     }
+    run_calibration(cfg)
+    return cfg
 
 
 def test_values_equal_the_m2_results_and_the_file_is_written(tmp_path):
@@ -84,8 +100,10 @@ def test_second_run_is_byte_identical_and_reads_saved_files_only(tmp_path):
     inputs = {path.name: path.read_bytes() for path in processed.iterdir()}
     write_results(cfg, "validation")
     first = (tmp_path / "reports" / "m3_validation.md").read_bytes()
+    figure = (tmp_path / "reports" / "figures" / "m3_val_policies.png").read_bytes()
     write_results(cfg, "validation")
     assert (tmp_path / "reports" / "m3_validation.md").read_bytes() == first
+    assert (tmp_path / "reports" / "figures" / "m3_val_policies.png").read_bytes() == figure
     # The score files are only read: none changed and none was added.
     assert {path.name: path.read_bytes() for path in processed.iterdir()} == inputs
 
@@ -208,3 +226,107 @@ def test_rq2_and_anomaly_answers_worked_by_hand():
     assert "ranks fraud better than chance" in anomaly_answer(hand_table(0.1, 0.5), k=1)
     assert "ranks fraud no better than chance" in anomaly_answer(hand_table(-0.1, 0.5), k=1)
     assert "ranks fraud worse than chance" in anomaly_answer(hand_table(-0.5, -0.1), k=1)
+
+
+# --- RQ3: Policies A, B and C (step 13.4) ---
+
+def lgbm_scores_and_p(tmp_path) -> tuple[pd.DataFrame, np.ndarray]:
+    """The LightGBM scores and their calibrated p, from the saved files."""
+    scored = pd.read_parquet(tmp_path / "processed" / "scores_lgbm.parquet")
+    calibrator = json.loads((tmp_path / "processed" / "calibrator.json").read_text(encoding="utf-8"))
+    return scored, calibrate(scored["score"], calibrator)
+
+
+def test_rq3_policy_a_equals_the_stage3_results_and_b_equals_the_policy(tmp_path):
+    cfg = make_cfg(tmp_path)
+    table = write_results(cfg, "validation")["rq3"]
+    # Policy A at the headline costs (review 5, friction 0) is LightGBM's stage 3 result.
+    saved = pd.read_csv(tmp_path / "reports" / "results_lgbm.csv").set_index("k")
+    for metric in ["precision_at_k", "recall_at_k", "savings"]:
+        rows = table[table["metric"] == metric]
+        assert rows["policy_a"].tolist() == saved.loc[BUDGETS, metric].tolist()
+    # Policy B: the same as calling step 13.2's policy on p from the saved calibrator.
+    scored, p = lgbm_scores_and_p(tmp_path)
+    for k in BUDGETS:
+        direct = summarise_days(daily_metrics(scored, top_k_expected_loss(scored, p, k), review_cost=5))
+        for metric in ["precision_at_k", "recall_at_k", "savings"]:
+            row = table[(table["metric"] == metric) & (table["k"] == k)]
+            assert row["policy_b"].item() == direct[metric]
+            assert row["difference"].item() == pytest.approx(direct[metric] - row["policy_a"].item())
+    assert table["wilcoxon_p"].notna().tolist() == (table["metric"] == "precision_at_k").tolist()
+
+
+def test_rq3_friction_and_policy_c_tables(tmp_path):
+    cfg = make_cfg(tmp_path)
+    tables = write_results(cfg, "validation")
+    headline, friction, c = tables["rq3"], tables["rq3_friction"], tables["rq3_c"]
+    # 2 budgets x 2 friction costs; at friction 0 the B - A savings equal the headline table's.
+    assert len(friction) == 4
+    for k in BUDGETS:
+        at_zero = friction[(friction["k"] == k) & (friction["friction_cost"] == 0)]
+        row = headline[(headline["metric"] == "savings") & (headline["k"] == k)]
+        assert at_zero["difference"].item() == pytest.approx(row["difference"].item())
+    # Every cell equals B - A computed directly with that friction cost.
+    scored, p = lgbm_scores_and_p(tmp_path)
+    for row in friction.to_dict("records"):
+        k, f = row["k"], row["friction_cost"]
+        a = summarise_days(daily_metrics(scored, top_k_per_day(scored, k), 5, f))["savings"]
+        b = summarise_days(daily_metrics(scored, top_k_expected_loss(scored, p, k), 5, f))["savings"]
+        assert row["difference"] == pytest.approx(b - a)
+    # Policy C: one row per cost setting, its alerts counted directly from step 13.2's policy.
+    assert len(c) == 4
+    for row in c.to_dict("records"):
+        alerts = flag_expected_loss(scored, p, row["review_cost"], row["friction_cost"])
+        assert row["alerts_mean"] == pytest.approx(alerts.groupby(scored["day"]).sum().mean())
+        direct = summarise_days(daily_metrics(scored, alerts, row["review_cost"], row["friction_cost"]))
+        assert row["savings"] == direct["savings"]
+    # Review cost cancels in B - A at a fixed k (step 13.3): the same difference at both review costs.
+    for f in [0, 20]:
+        gaps = (c["policy_b"] - c["policy_a"])[c["friction_cost"] == f]
+        assert gaps.iloc[0] == pytest.approx(gaps.iloc[1])
+    # The figure has Policies A and B at each k and one point for Policy C.
+    points = tables["rq3_points"]
+    assert points["policy"].tolist() == ["policy_a"] * 2 + ["policy_b"] * 2 + ["policy_c"]
+    assert points.loc[points["policy"] != "policy_c", "alerts_per_day"].tolist() == [2, 5, 2, 5]
+
+
+def test_rq3_section_and_figure_are_written(tmp_path):
+    cfg = make_cfg(tmp_path)
+    write_results(cfg, "validation")
+    text = (tmp_path / "reports" / "m3_validation.md").read_text(encoding="utf-8")
+    assert "## RQ3: rank by probability or by expected loss? (D15, D16)" in text
+    assert "**Development check, not the answer to RQ3.**" in text and "fitted on days 90-95" in text
+    assert "**Decision rule (M3 plan), rehearsed on block 4.** Policy B - Policy A savings at k = 5" in text
+    assert "### Calibration check (D14)" in text and "Checked on days 96-97, which it did not see" in text
+    assert "![Savings by policy against alerts per day](figures/m3_val_policies.png)" in text
+    assert (tmp_path / "reports" / "figures" / "m3_val_policies.png").stat().st_size > 0
+    # RQ3 is added after RQ2, which stays as it was.
+    assert text.index("## RQ2") < text.index("## RQ3")
+
+
+@pytest.mark.parametrize("change", [{"model": "baseline"}, {"fit_rows": 1}, {"fit_days": [90, 97]}])
+def test_rq3_calibrator_must_match_the_score_file(tmp_path, change):
+    cfg = make_cfg(tmp_path)
+    path = tmp_path / "processed" / "calibrator.json"
+    path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")) | change), encoding="utf-8")
+    with pytest.raises(ValueError, match="calibrator does not match"):
+        write_results(cfg, "validation")
+
+
+def savings_table(low: float, high: float) -> pd.DataFrame:
+    """Savings and precision@k rows at k = 1 for the worked example below."""
+    return pd.DataFrame({
+        "metric": ["precision_at_k", "savings"],
+        "k": pd.array([1, 1], dtype="Int64"),
+        "difference": [-0.2, 1500.0],
+        "difference_low": [-0.3, low],
+        "difference_high": [-0.1, high],
+    })
+
+
+def test_rq3_answer_worked_by_hand():
+    above = rq3_answer(savings_table(500, 2500), k=1)
+    assert ("Policy B - Policy A savings at k = 1 = +1,500 [+500 to +2,500] dollars: the interval is above 0, "
+            "so Policy B (expected loss) saves more. Precision@1 changes by -0.200 [-0.300 to -0.100].") == above
+    assert "so Policy A (score) saves more" in rq3_answer(savings_table(-2500, -500), k=1)
+    assert "so neither policy saves more" in rq3_answer(savings_table(-500, 2500), k=1)

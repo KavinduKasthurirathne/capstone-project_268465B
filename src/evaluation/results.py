@@ -13,25 +13,35 @@ interval around each value and around each difference between two scorings,
 the RQ1 and RQ2 decision rules from the M3 plan, and the card-level metrics
 (D19). Every number is a *validation* result on block 4. The final test
 (blocks 5-6) is added as --split test at step 15.1, and later steps add the
-RQ3 and RQ4 sections.
+RQ4 section.
+
+RQ3 (step 13.4) also reads the saved Platt calibrator (step 13.1) and runs
+Policies A, B and C on the LightGBM scores over the cost grid (D15, D16).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
+from sklearn.metrics import brier_score_loss
 
 from src.evaluation import compare
 from src.evaluation.compare import BASELINE, IMPROVED
 from src.evaluation.metrics import (UID, budget_results, daily_card_metrics, daily_metrics, ranking_metrics,
                                     summarise_card_days, summarise_days)
-from src.evaluation.policy import DAY, SCORE, top_k_per_day
+from src.evaluation.policy import DAY, SCORE, flag_expected_loss, top_k_expected_loss, top_k_per_day
 from src.evaluation.stats import (day_counts, interval, resample_mean, resample_ranking, resample_sum,
                                   wilcoxon_p)
 from src.features.preprocess import LABEL
+from src.models.calibrate import calibrate, daily_frauds, fit_end_day, reliability_table
 from src.utils.config import load_config, set_seed
 
 logger = logging.getLogger(__name__)
@@ -51,6 +61,13 @@ LABELS = {**compare.LABELS, "card_precision_at_k": "Card precision@k", "card_rec
           "alerts_per_card": "Alerts per alerted card"}
 DECIMALS = {**compare.DECIMALS, "card_precision_at_k": ".3f", "card_recall_at_k": ".3f",
             "alerts_per_card": ".3f"}
+# RQ3 (D15): the three policies, all run on the scores of the calibration model (the M2 LightGBM).
+POLICY_A, POLICY_B, POLICY_C = "policy_a", "policy_b", "policy_c"
+NAMES |= {POLICY_A: "Policy A (score)", POLICY_B: "Policy B (expected loss)", POLICY_C: "Policy C (no cap)"}
+RQ3_METRICS = ["precision_at_k", "recall_at_k", "savings"]
+# Blue and orange as in the M2 figures, plus aqua: every pair passed a colour-blindness check.
+# Aqua is light on white, so Policy C's point also gets a text label.
+POLICY_COLORS = {POLICY_A: "#2a78d6", POLICY_B: "#eb6834", POLICY_C: "#00b894"}
 
 
 def check_cards(scores: dict[str, pd.DataFrame]) -> None:
@@ -104,16 +121,18 @@ def metric_values(scored: pd.DataFrame, budgets: list[int], review_cost: float,
 
 
 def paired_table(values: dict, resampled: dict, level: float, budgets: list[int],
-                 reference: str, candidate: str) -> pd.DataFrame:
+                 reference: str, candidate: str,
+                 metrics: list[str] = TRANSACTION_METRICS + CARD_METRICS) -> pd.DataFrame:
     """One row per metric (and k): each scoring's value with its interval, and the
     candidate - reference difference with its interval.
 
     The difference's interval comes from the differences resample by resample,
     not from the two scorings' intervals, because both were resampled on the
     same days (D18). measurable = the difference's interval excludes 0.
+    metrics defaults to every metric of RQ1 and RQ2; RQ3 passes its own three.
     """
     rows = []
-    for metric in TRANSACTION_METRICS + CARD_METRICS:
+    for metric in metrics:
         for k in [None] if metric in compare.RANKING_METRICS else budgets:
             key = (metric, k)
             row = {"metric": metric, "k": k}
@@ -264,6 +283,318 @@ def format_room(room: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def load_calibrated(cfg: dict, scored: pd.DataFrame) -> tuple[np.ndarray, dict]:
+    """Calibrated p for each row of the calibration model's score file, from the saved calibrator (step 13.1).
+
+    Read, not refitted. The calibrator records what it was fitted on, and that
+    must match this score file's rows before fit_end_day: the same model, days,
+    row count and fraud count. Otherwise it is left over from another run, or
+    was fitted on days inside the label gap, and the script stops.
+    """
+    calibrator = json.loads((cfg["paths"]["processed_dir"] / cfg["files"]["calibrator"]).read_text(encoding="utf-8"))
+    fit = scored[scored[DAY] < fit_end_day(cfg)]
+    expected = {"model": cfg["calibration"]["model"], "fit_days": [int(fit[DAY].min()), int(fit[DAY].max())],
+                "fit_rows": len(fit), "fit_frauds": int(fit[LABEL].sum())}
+    if any(calibrator[key] != value for key, value in expected.items()):
+        raise ValueError(f"The saved calibrator does not match the {expected['model']} score file "
+                         f"({expected}); rerun python -m src.models.calibrate")
+    return calibrate(scored[SCORE], calibrator), calibrator
+
+
+def policy_days(scored: pd.DataFrame, p: np.ndarray, budgets: list[int], review_costs: list[float],
+                friction_costs: list[float]) -> dict[tuple, pd.DataFrame]:
+    """Daily metrics of every policy at every budget and cost setting.
+
+    Keyed (policy, k, review cost, friction cost), with k = None for Policy C,
+    which has no cap. A's and B's alerts do not depend on the costs, so they
+    are made once per k and only their savings change with the costs. C's
+    alerts depend on both costs, so they are made per setting.
+    """
+    days = {}
+    for k in budgets:
+        for policy, alerts in [(POLICY_A, top_k_per_day(scored, k)), (POLICY_B, top_k_expected_loss(scored, p, k))]:
+            for review in review_costs:
+                for friction in friction_costs:
+                    days[(policy, k, review, friction)] = daily_metrics(scored, alerts, review, friction)
+    for review in review_costs:
+        for friction in friction_costs:
+            alerts = flag_expected_loss(scored, p, review, friction)
+            days[(POLICY_C, None, review, friction)] = daily_metrics(scored, alerts, review, friction)
+    return days
+
+
+def headline_table(days: dict, counts: pd.DataFrame, level: float, budgets: list[int],
+                   review: float, friction: float) -> pd.DataFrame:
+    """Policy B vs Policy A at the headline costs: a paired table of precision@k, recall@k and savings.
+
+    Both policies are resampled with the same drawn days as RQ1 and RQ2, so the
+    B - A interval is paired (D18). Wilcoxon p on the daily precision@k
+    differences, as for RQ1 and RQ2.
+    """
+    values, resampled = {POLICY_A: {}, POLICY_B: {}}, {POLICY_A: {}, POLICY_B: {}}
+    for policy in [POLICY_A, POLICY_B]:
+        for k in budgets:
+            daily = days[(policy, k, review, friction)]
+            summary = summarise_days(daily)
+            drawn = {"precision_at_k": resample_mean(daily["precision"], counts),
+                     "recall_at_k": resample_mean(daily["recall"], counts),
+                     "savings": resample_sum(daily["savings"], counts)}
+            for metric, samples in drawn.items():
+                values[policy][(metric, k)] = summary[metric]
+                resampled[policy][(metric, k)] = samples
+    table = paired_table(values, resampled, level, budgets, POLICY_A, POLICY_B, RQ3_METRICS)
+    table["wilcoxon_p"] = [
+        wilcoxon_p(days[(POLICY_B, k, review, friction)]["precision"], days[(POLICY_A, k, review, friction)]["precision"])
+        if metric == "precision_at_k" else np.nan for metric, k in zip(table["metric"], table["k"])]
+    return table
+
+
+def friction_table(days: dict, counts: pd.DataFrame, level: float, budgets: list[int],
+                   friction_costs: list[float], review: float) -> pd.DataFrame:
+    """Policy B - Policy A savings at every k and friction cost, with its paired interval.
+
+    Only the headline review cost is needed: at a fixed k both policies send
+    the same alerts per day, so any other review cost takes the same amount
+    off both and leaves the difference unchanged (step 13.3).
+    """
+    rows = []
+    for k in budgets:
+        for friction in friction_costs:
+            a = days[(POLICY_A, k, review, friction)]["savings"]
+            b = days[(POLICY_B, k, review, friction)]["savings"]
+            low, high = interval(resample_sum(b, counts) - resample_sum(a, counts), level)
+            rows.append({"k": k, "friction_cost": friction, "difference": float(b.sum() - a.sum()),
+                         "difference_low": low, "difference_high": high})
+    return pd.DataFrame(rows)
+
+
+def policy_c_table(days: dict, counts: pd.DataFrame, level: float, review_costs: list[float],
+                   friction_costs: list[float], k: int) -> pd.DataFrame:
+    """Policy C at every cost setting: alerts per day, precision, recall and savings
+    with its interval, next to Policies A's and B's savings at budget k for scale."""
+    rows = []
+    for review in review_costs:
+        for friction in friction_costs:
+            daily = days[(POLICY_C, None, review, friction)]
+            summary = summarise_days(daily)
+            low, high = interval(resample_sum(daily["savings"], counts), level)
+            rows.append({"review_cost": review, "friction_cost": friction,
+                         "alerts_mean": float(daily["alerts"].mean()), "alerts_min": int(daily["alerts"].min()),
+                         "alerts_max": int(daily["alerts"].max()),
+                         "precision": summary["precision_at_k"], "recall": summary["recall_at_k"],
+                         "savings": summary["savings"], "savings_low": low, "savings_high": high,
+                         POLICY_A: float(days[(POLICY_A, k, review, friction)]["savings"].sum()),
+                         POLICY_B: float(days[(POLICY_B, k, review, friction)]["savings"].sum())})
+    return pd.DataFrame(rows)
+
+
+def policy_points(days: dict, counts: pd.DataFrame, level: float, budgets: list[int],
+                  review: float, friction: float) -> pd.DataFrame:
+    """For the figure: each policy's mean alerts per day and savings with its interval, at the headline costs."""
+    keys = [(policy, k) for policy in [POLICY_A, POLICY_B] for k in budgets] + [(POLICY_C, None)]
+    rows = []
+    for policy, k in keys:
+        daily = days[(policy, k, review, friction)]
+        low, high = interval(resample_sum(daily["savings"], counts), level)
+        rows.append({"policy": policy, "k": k, "alerts_per_day": float(daily["alerts"].mean()),
+                     "savings": float(daily["savings"].sum()), "savings_low": low, "savings_high": high})
+    return pd.DataFrame(rows)
+
+
+def calibration_check(scored: pd.DataFrame, p: np.ndarray, cfg: dict) -> dict:
+    """The D14 check on the days the calibrator did not see (fit_end_day onwards):
+    Brier score of the raw score and of p, the reliability table, and expected vs actual frauds per day."""
+    held = (scored[DAY] >= fit_end_day(cfg)).to_numpy()
+    check, p_check = scored[held], p[held]
+    return {"days": (int(check[DAY].min()), int(check[DAY].max())), "rows": len(check),
+            "frauds": int(check[LABEL].sum()),
+            "brier_raw": float(brier_score_loss(check[LABEL], check[SCORE])),
+            "brier_calibrated": float(brier_score_loss(check[LABEL], p_check)),
+            "reliability": reliability_table(check[LABEL], p_check, cfg["calibration"]["bins"]),
+            "daily": daily_frauds(check, p_check)}
+
+
+def rq3_answer(table: pd.DataFrame, k: int) -> str:
+    """The RQ3 decision rule from the M3 plan, in words: the sign of the Policy B -
+    Policy A savings interval at budget k says which policy saves more."""
+    row, precision = difference_row(table, "savings", k), difference_row(table, "precision_at_k", k)
+    verdict = {"above": "the interval is above 0, so Policy B (expected loss) saves more",
+               "below": "the interval is below 0, so Policy A (score) saves more",
+               "includes": "the interval includes 0, so neither policy saves more"}
+    return (f"Policy B - Policy A savings at k = {k} = "
+            f"{with_interval(row['difference'], row['difference_low'], row['difference_high'], '+,.0f')} dollars: "
+            f"{verdict[side_of_zero(row)]}. Precision@{k} changes by "
+            f"{with_interval(precision['difference'], precision['difference_low'], precision['difference_high'], '+.3f')}.")
+
+
+def format_friction(table: pd.DataFrame) -> pd.DataFrame:
+    """The B - A savings by k and friction cost as text: one row per k, one column per friction cost."""
+    cells = table.assign(cell=[with_interval(d, low, high, "+,.0f") for d, low, high
+                               in zip(table["difference"], table["difference_low"], table["difference_high"])])
+    wide = cells.pivot(index="k", columns="friction_cost", values="cell")
+    wide.columns = [f"Friction ${f:g}" for f in wide.columns]
+    return wide.reset_index()
+
+
+def format_policy_c(table: pd.DataFrame, k: int) -> pd.DataFrame:
+    """The Policy C table as text."""
+    rows = []
+    for row in table.to_dict("records"):
+        rows.append({
+            "Review ($)": f"{row['review_cost']:g}",
+            "Friction ($)": f"{row['friction_cost']:g}",
+            "Alerts per day, mean (min-max)": f"{row['alerts_mean']:.1f} ({row['alerts_min']}-{row['alerts_max']})",
+            "Precision": format(row["precision"], ".3f"),
+            "Recall": format(row["recall"], ".3f"),
+            "Savings ($)": with_interval(row["savings"], row["savings_low"], row["savings_high"], ",.0f"),
+            f"Policy A savings, k = {k}": format(row[POLICY_A], ",.0f"),
+            f"Policy B savings, k = {k}": format(row[POLICY_B], ",.0f"),
+        })
+    return pd.DataFrame(rows)
+
+
+def format_reliability(table: pd.DataFrame) -> pd.DataFrame:
+    """The reliability table as text; an empty bin has no mean p or fraud rate."""
+    def maybe(value: float) -> str:
+        return "" if pd.isna(value) else format(value, ".3f")
+
+    return pd.DataFrame({
+        "Calibrated p": [f"{max(b.left, 0):.1f}-{b.right:.1f}" for b in table.index],
+        "Transactions": [format(n, ",") for n in table["rows"]],
+        "Mean p": [maybe(v) for v in table["mean_p"]],
+        "Fraud rate": [maybe(v) for v in table["fraud_rate"]],
+        "Expected frauds": [format(v, ",.1f") for v in table["expected"]],
+        "Actual frauds": [format(int(v), ",") for v in table["actual"]],
+    })
+
+
+def format_daily_frauds(daily: pd.DataFrame) -> pd.DataFrame:
+    """Expected vs actual frauds per day as text, with the total."""
+    rows = [{"Day": str(day), "Expected frauds (sum of p)": format(row["expected"], ",.1f"),
+             "Actual frauds": format(int(row["actual"]), ",")} for day, row in daily.iterrows()]
+    rows.append({"Day": "All", "Expected frauds (sum of p)": format(daily["expected"].sum(), ",.1f"),
+                 "Actual frauds": format(int(daily["actual"].sum()), ",")})
+    return pd.DataFrame(rows)
+
+
+def plot_policies(points: pd.DataFrame, review: float, friction: float, path: Path) -> None:
+    """RQ3 figure: each policy's savings against the alerts it sends a day, at the headline costs.
+
+    Policies A and B are lines over the budgets k (they send k alerts a day);
+    Policy C has no cap, so it is one point wherever its threshold puts it. The
+    bars are 95% intervals. Alerts on the x axis show what each policy's
+    savings cost in analyst time.
+    """
+    fig = Figure(figsize=(7.5, 4.2))
+    ax = fig.subplots()
+    for policy, marker in [(POLICY_A, "o"), (POLICY_B, "s"), (POLICY_C, "D")]:
+        rows = points[points["policy"] == policy]
+        savings, low, high = (rows[c].to_numpy() for c in ["savings", "savings_low", "savings_high"])
+        ax.errorbar(rows["alerts_per_day"].to_numpy(), savings, yerr=np.vstack([savings - low, high - savings]),
+                    color=POLICY_COLORS[policy], linewidth=2, marker=marker, markersize=6, capsize=3,
+                    label=NAMES[policy])
+    c = points[points["policy"] == POLICY_C].iloc[0]
+    ax.annotate(f"{c['alerts_per_day']:.0f} alerts a day", (c["alerts_per_day"], c["savings"]),
+                xytext=(-10, 0), textcoords="offset points", ha="right", va="center")
+    # "\\$" is a plain dollar sign: matplotlib reads text between two "$" as a maths formula.
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: "\\$0" if value == 0 else f"\\${value / 1000:,.0f}k"))
+    ax.set_xlim(0, points["alerts_per_day"].max() * 1.08)
+    ax.set_ylim(bottom=min(0, points["savings_low"].min()))
+    ax.set(xlabel="Mean alerts per day (Policies A and B: the budget k)", ylabel="Savings over the window",
+           title=f"Savings by policy on block 4 (development check), review \\${review:g}, friction \\${friction:g}")
+    ax.legend(frameon=False, loc="upper left")
+    compare._tidy(ax)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+
+
+def rq3_results(scored: pd.DataFrame, counts: pd.DataFrame, cfg: dict) -> dict:
+    """Everything the RQ3 section needs: the tables (numbers), the figure points and the calibration check."""
+    p, calibrator = load_calibrated(cfg, scored)
+    ev, level, k = cfg["evaluation"], cfg["stats"]["level"], cfg["results"]["decision_k"]
+    review, friction = ev["review_cost"], ev["friction_cost"]
+    days = policy_days(scored, p, ev["budgets"], ev["review_costs"], ev["friction_costs"])
+    return {
+        "rq3": headline_table(days, counts, level, ev["budgets"], review, friction),
+        "rq3_friction": friction_table(days, counts, level, ev["budgets"], ev["friction_costs"], review),
+        "rq3_c": policy_c_table(days, counts, level, ev["review_costs"], ev["friction_costs"], k),
+        "rq3_points": policy_points(days, counts, level, ev["budgets"], review, friction),
+        "calibrator": calibrator,
+        "check": calibration_check(scored, p, cfg),
+    }
+
+
+def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str) -> str:
+    """The text of the RQ3 section, appended to the results file after RQ2."""
+    ev, k = cfg["evaluation"], cfg["results"]["decision_k"]
+    review, friction = ev["review_cost"], ev["friction_cost"]
+    calibrator, check = rq3["calibrator"], rq3["check"]
+    first, last = calibrator["fit_days"]
+    days = scored[DAY].nunique()
+    model = cfg["calibration"]["model"]
+    lines = [
+        "## RQ3: rank by probability or by expected loss? (D15, D16)",
+        "",
+        f"**Development check, not the answer to RQ3.** Policies B and C use p, the {NAMES[model]} score "
+        f"calibrated by the Platt calibrator of step 13.1, which was fitted on days {first}-{last} of this same "
+        f"block ({last - first + 1} of its {days} days). On those days B and C are judged partly on labels the "
+        "calibrator saw. RQ3 is answered on the final test (blocks 5-6), whose rows the calibrator never sees. "
+        f"Policy A ranks by the raw score, so its rows equal the stage 3 results (results_{model}.csv).",
+        "",
+        "All three policies run on the same LightGBM scores. Policy A: each day's top k by score. Policy B: each "
+        "day's top k by expected loss = p x amount, ties to the lower TransactionID. Policy C: no daily cap; "
+        "flag a transaction when p x amount > review cost + (1 - p) x friction cost. Savings = fraud amount caught "
+        "- review cost x alerts - friction cost x false alerts (D16). The cost settings are assumed values, not "
+        "industry facts.",
+        "",
+        f"### Policies A and B at the headline costs (review ${review:g}, friction ${friction:g})",
+        "",
+        compare.markdown_table(format_paired(rq3["rq3"], RQ3_METRICS, POLICY_A, POLICY_B)),
+        "",
+        "Difference = Policy B - Policy A, on the same days. Precision@k and recall@k count transactions, so they "
+        "treat a $5 fraud and a $2,000 fraud alike; savings weigh each by its amount.",
+        "",
+        f"**Decision rule (M3 plan), rehearsed on block 4.** {rq3_answer(rq3['rq3'], k)}",
+        "",
+        "### Sensitivity: Policy B - Policy A savings by friction cost",
+        "",
+        compare.markdown_table(format_friction(rq3["rq3_friction"])),
+        "",
+        "Dollars over the window, with 95% intervals. The same at every review cost in the grid ("
+        + " / ".join(f"${c:g}" for c in ev["review_costs"]) + "): at a fixed k both policies send the same "
+        "number of alerts a day, so the review cost takes the same amount off both. Only friction, charged on "
+        "false alerts, can change which policy saves more.",
+        "",
+        "### Policy C over the cost grid",
+        "",
+        compare.markdown_table(format_policy_c(rq3["rq3_c"], k)),
+        "",
+        "Policy C has no daily cap, so its alerts per day follow the costs, not the team's capacity. Precision "
+        "and recall are means over days, as for A and B. Policy A's and Policy B's savings at the same costs are "
+        f"given for scale, at k = {k}.",
+        "",
+        f"![Savings by policy against alerts per day]({figure_link})",
+        "",
+        "### Calibration check (D14)",
+        "",
+        f"Calibrator (step 13.1, read from {cfg['files']['calibrator']}): slope {calibrator['slope']:.4f}, "
+        f"intercept {calibrator['intercept']:.4f}, fitted on days {first}-{last} ({calibrator['fit_rows']:,} "
+        f"transactions, {calibrator['fit_frauds']:,} frauds). Checked on days {check['days'][0]}-{check['days'][1]}, "
+        f"which it did not see: {check['rows']:,} transactions, {check['frauds']:,} frauds. Brier score (mean "
+        f"squared error of the probability, lower is better): raw score {check['brier_raw']:.4f}, calibrated p "
+        f"{check['brier_calibrated']:.4f}.",
+        "",
+        compare.markdown_table(format_reliability(check["reliability"])),
+        "",
+        f"{cfg['calibration']['bins']} equal-width bins of calibrated p. Well calibrated: in each bin the mean p is "
+        "close to the fraud rate, and the expected frauds (the sum of p) close to the actual ones. Bins with few "
+        "transactions are noisy.",
+        "",
+        compare.markdown_table(format_daily_frauds(check["daily"])),
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers: dict[str, str],
                     scored: pd.DataFrame, window: str, split: str, cfg: dict) -> str:
     """The text of the results file. tables and answers are keyed as PAIRS."""
@@ -369,10 +700,22 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
                "anomaly": anomaly_answer(tables["anomaly"], k)}
     window = results[BASELINE]["window"].iloc[0]
     text = report_markdown(tables, room, answers, scores[BASELINE], window, split, cfg)
-    out = cfg["paths"]["reports_dir"] / cfg["files"][REPORT_FILES[split]]
+
+    # RQ3 (D15, D16): Policies A-C on the calibration model's scores, with the same drawn days.
+    start = time.perf_counter()
+    rq3 = rq3_results(scores[cfg["calibration"]["model"]], counts, cfg)
+    reports_dir, figures_dir = cfg["paths"]["reports_dir"], cfg["paths"]["figures_dir"]
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    figure = figures_dir / cfg["results"]["figures"][split]["policies"]
+    plot_policies(rq3["rq3_points"], evaluation["review_cost"], evaluation["friction_cost"], figure)
+    logger.info("RQ3 in %.0f s; saved %s", time.perf_counter() - start, figure)
+    link = Path(os.path.relpath(figure, reports_dir)).as_posix()  # relative, so it works on GitHub and in a clone
+    text += rq3_markdown(rq3, scores[cfg["calibration"]["model"]], cfg, link)
+
+    out = reports_dir / cfg["files"][REPORT_FILES[split]]
     out.write_text(text, encoding="utf-8")
     logger.info("saved %s", out)
-    return tables
+    return tables | {name: rq3[name] for name in ["rq3", "rq3_friction", "rq3_c", "rq3_points"]}
 
 
 def main() -> None:

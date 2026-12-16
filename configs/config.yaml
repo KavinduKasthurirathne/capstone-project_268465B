@@ -91,6 +91,9 @@ stats:
 # Milestone 3 results with intervals (src/evaluation/results.py, step 11.3).
 results:
   decision_k: 100               # the budget in the decision rules of the M3 plan; the other k are sensitivity
+  figures:                      # written to figures_dir, one set per --split
+    validation:
+      policies: m3_val_policies.png   # RQ3 (step 13.4): savings of Policies A-C against alerts per day, headline costs
 
 # Baseline vs LightGBM comparison on block 4 (src/evaluation/compare.py, step 8.1).
 compare:

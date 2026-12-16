@@ -106,3 +106,91 @@ The Isolation Forest score used as the ranking by itself, against a random ranki
 | Savings ($) | 150 | 3,715 [-3,481 to 12,083] | 77,113 [59,709 to 95,943] | +73,398 [+55,202 to +93,528] | yes |  |
 
 Difference = Isolation Forest - random ranking. Isolation Forest - random ranking precision@100 = +0.253 [+0.210 to +0.300]: the anomaly score alone ranks fraud better than chance.
+## RQ3: rank by probability or by expected loss? (D15, D16)
+
+**Development check, not the answer to RQ3.** Policies B and C use p, the LightGBM score calibrated by the Platt calibrator of step 13.1, which was fitted on days 90-112 of this same block (23 of its 30 days). On those days B and C are judged partly on labels the calibrator saw. RQ3 is answered on the final test (blocks 5-6), whose rows the calibrator never sees. Policy A ranks by the raw score, so its rows equal the stage 3 results (results_lgbm.csv).
+
+All three policies run on the same LightGBM scores. Policy A: each day's top k by score. Policy B: each day's top k by expected loss = p x amount, ties to the lower TransactionID. Policy C: no daily cap; flag a transaction when p x amount > review cost + (1 - p) x friction cost. Savings = fraud amount caught - review cost x alerts - friction cost x false alerts (D16). The cost settings are assumed values, not industry facts.
+
+### Policies A and B at the headline costs (review $5, friction $0)
+
+| Metric | k | Policy A (score) | Policy B (expected loss) | Difference | Measurable | Wilcoxon p |
+| --- | --- | --- | --- | --- | --- | --- |
+| Precision@k | 30 | 0.870 [0.816 to 0.921] | 0.503 [0.447 to 0.560] | -0.367 [-0.420 to -0.309] | yes | 2e-06 |
+| Precision@k | 60 | 0.737 [0.677 to 0.795] | 0.408 [0.364 to 0.456] | -0.329 [-0.382 to -0.278] | yes | 1.7e-06 |
+| Precision@k | 100 | 0.585 [0.529 to 0.645] | 0.357 [0.318 to 0.395] | -0.229 [-0.267 to -0.192] | yes | 1.7e-06 |
+| Precision@k | 150 | 0.452 [0.409 to 0.502] | 0.312 [0.278 to 0.346] | -0.140 [-0.170 to -0.113] | yes | 1.7e-06 |
+| Recall@k | 30 | 0.208 [0.193 to 0.225] | 0.119 [0.105 to 0.134] | -0.089 [-0.103 to -0.074] | yes |  |
+| Recall@k | 60 | 0.346 [0.324 to 0.370] | 0.192 [0.173 to 0.211] | -0.154 [-0.176 to -0.133] | yes |  |
+| Recall@k | 100 | 0.453 [0.426 to 0.484] | 0.278 [0.253 to 0.302] | -0.175 [-0.199 to -0.151] | yes |  |
+| Recall@k | 150 | 0.522 [0.494 to 0.552] | 0.363 [0.331 to 0.392] | -0.159 [-0.185 to -0.133] | yes |  |
+| Savings ($) | 30 | 65,722 [53,867 to 79,432] | 203,779 [164,898 to 249,997] | +138,057 [+99,782 to +184,700] | yes |  |
+| Savings ($) | 60 | 126,961 [109,029 to 149,193] | 268,443 [224,835 to 319,094] | +141,482 [+104,458 to +184,680] | yes |  |
+| Savings ($) | 100 | 193,318 [166,854 to 224,220] | 325,360 [276,587 to 382,469] | +132,042 [+96,837 to +170,254] | yes |  |
+| Savings ($) | 150 | 254,554 [219,931 to 293,592] | 377,084 [325,677 to 435,014] | +122,530 [+92,199 to +154,439] | yes |  |
+
+Difference = Policy B - Policy A, on the same days. Precision@k and recall@k count transactions, so they treat a $5 fraud and a $2,000 fraud alike; savings weigh each by its amount.
+
+**Decision rule (M3 plan), rehearsed on block 4.** Policy B - Policy A savings at k = 100 = +132,042 [+96,837 to +170,254] dollars: the interval is above 0, so Policy B (expected loss) saves more. Precision@100 changes by -0.229 [-0.267 to -0.192].
+
+### Sensitivity: Policy B - Policy A savings by friction cost
+
+| k | Friction $0 | Friction $5 | Friction $20 |
+| --- | --- | --- | --- |
+| 30 | +138,057 [+99,782 to +184,700] | +136,407 [+98,110 to +183,019] | +131,457 [+93,050 to +178,366] |
+| 60 | +141,482 [+104,458 to +184,680] | +138,522 [+101,297 to +181,581] | +129,642 [+92,211 to +173,425] |
+| 100 | +132,042 [+96,837 to +170,254] | +128,612 [+93,567 to +166,994] | +118,322 [+82,647 to +156,949] |
+| 150 | +122,530 [+92,199 to +154,439] | +119,370 [+89,044 to +151,068] | +109,890 [+79,399 to +141,431] |
+
+Dollars over the window, with 95% intervals. The same at every review cost in the grid ($2 / $5 / $10 / $25): at a fixed k both policies send the same number of alerts a day, so the review cost takes the same amount off both. Only friction, charged on false alerts, can change which policy saves more.
+
+### Policy C over the cost grid
+
+| Review ($) | Friction ($) | Alerts per day, mean (min-max) | Precision | Recall | Savings ($) | Policy A savings, k = 100 | Policy B savings, k = 100 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 | 0 | 1021.7 (599-2230) | 0.109 | 0.834 | 561,600 [499,691 to 627,402] | 202,318 | 334,360 |
+| 2 | 5 | 480.8 (283-1003) | 0.188 | 0.678 | 466,076 [403,783 to 531,067] | 196,098 | 324,710 |
+| 2 | 20 | 208.7 (120-354) | 0.323 | 0.511 | 344,804 [287,442 to 408,360] | 177,438 | 295,760 |
+| 5 | 0 | 590.5 (344-1266) | 0.162 | 0.715 | 488,441 [427,465 to 553,645] | 193,318 | 325,360 |
+| 5 | 5 | 370.2 (224-739) | 0.224 | 0.620 | 427,737 [366,375 to 492,712] | 187,098 | 315,710 |
+| 5 | 20 | 185.0 (111-307) | 0.344 | 0.483 | 320,942 [266,796 to 381,272] | 168,438 | 286,760 |
+| 10 | 0 | 357.7 (215-707) | 0.220 | 0.590 | 414,211 [352,909 to 478,320] | 178,318 | 310,360 |
+| 10 | 5 | 265.9 (163-500) | 0.265 | 0.530 | 373,649 [313,496 to 437,408] | 172,098 | 300,710 |
+| 10 | 20 | 153.3 (91-236) | 0.368 | 0.428 | 291,599 [240,854 to 349,566] | 153,438 | 271,760 |
+| 25 | 0 | 157.2 (91-262) | 0.316 | 0.375 | 288,527 [235,815 to 347,176] | 133,318 | 265,360 |
+| 25 | 5 | 135.1 (74-213) | 0.344 | 0.352 | 268,162 [219,672 to 324,568] | 127,098 | 255,710 |
+| 25 | 20 | 95.9 (46-170) | 0.424 | 0.310 | 229,752 [182,706 to 285,881] | 108,438 | 226,760 |
+
+Policy C has no daily cap, so its alerts per day follow the costs, not the team's capacity. Precision and recall are means over days, as for A and B. Policy A's and Policy B's savings at the same costs are given for scale, at k = 100.
+
+![Savings by policy against alerts per day](figures/m3_val_policies.png)
+
+### Calibration check (D14)
+
+Calibrator (step 13.1, read from calibrator.json): slope 1.0291, intercept -2.3100, fitted on days 90-112 (76,823 transactions, 2,809 frauds). Checked on days 113-119, which it did not see: 21,792 transactions, 1,089 frauds. Brier score (mean squared error of the probability, lower is better): raw score 0.0681, calibrated p 0.0296.
+
+| Calibrated p | Transactions | Mean p | Fraud rate | Expected frauds | Actual frauds |
+| --- | --- | --- | --- | --- | --- |
+| 0.0-0.1 | 19,770 | 0.017 | 0.018 | 329.5 | 360 |
+| 0.1-0.2 | 894 | 0.140 | 0.125 | 124.8 | 112 |
+| 0.2-0.3 | 319 | 0.246 | 0.266 | 78.6 | 85 |
+| 0.3-0.4 | 155 | 0.346 | 0.342 | 53.7 | 53 |
+| 0.4-0.5 | 91 | 0.446 | 0.352 | 40.6 | 32 |
+| 0.5-0.6 | 65 | 0.547 | 0.508 | 35.6 | 33 |
+| 0.6-0.7 | 54 | 0.650 | 0.630 | 35.1 | 34 |
+| 0.7-0.8 | 78 | 0.746 | 0.692 | 58.2 | 54 |
+| 0.8-0.9 | 97 | 0.854 | 0.845 | 82.8 | 82 |
+| 0.9-1.0 | 269 | 0.962 | 0.907 | 258.8 | 244 |
+
+10 equal-width bins of calibrated p. Well calibrated: in each bin the mean p is close to the fraud rate, and the expected frauds (the sum of p) close to the actual ones. Bins with few transactions are noisy.
+
+| Day | Expected frauds (sum of p) | Actual frauds |
+| --- | --- | --- |
+| 113 | 133.0 | 150 |
+| 114 | 129.7 | 139 |
+| 115 | 158.7 | 163 |
+| 116 | 195.4 | 194 |
+| 117 | 136.4 | 117 |
+| 118 | 161.8 | 145 |
+| 119 | 182.7 | 181 |
+| All | 1,097.7 | 1,089 |
