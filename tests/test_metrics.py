@@ -5,7 +5,7 @@ import pytest
 
 from src.evaluation.metrics import (budget_results, daily_card_metrics, daily_metrics, ranking_metrics,
                                     summarise_card_days, summarise_days)
-from src.evaluation.policy import top_k_per_day
+from src.evaluation.policy import top_k_expected_loss, top_k_per_day
 from src.utils.config import load_config
 
 
@@ -93,6 +93,79 @@ def test_amounts_are_added_up_in_float64():
     # float() first: NumPy compares a plain number with a float32 in float32,
     # where 16,777,217 also rounds to 16,777,216, so the check would always pass.
     assert float(daily.loc[0, "amount_caught"]) == 16_777_217
+
+
+
+# --- Friction cost and the cost grid (D16) ---
+
+def test_friction_toy_worked_by_hand():
+    # The toy above with review 5 and friction 20. Day 0: 2 alerts, 1 caught, so 1 false alert:
+    #   100 - 5 x 2 - 20 x 1 = 70. Day 1: 2 alerts, both fraud, no false alert: 70 - 5 x 2 - 0 = 60.
+    df, alerts = toy()
+    daily = daily_metrics(df, alerts, review_cost=5, friction_cost=20)
+    assert daily["savings"].tolist() == [70.0, 60.0]
+    assert summarise_days(daily)["savings"] == 130.0
+
+
+def random_day_table(rows_per_day: list[int], seed: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
+    """Scored rows with labels and amounts; score = p, a probability. The smallest day has fewer rows than most k."""
+    rng = np.random.default_rng(seed)
+    day = np.repeat(np.arange(len(rows_per_day)), rows_per_day)
+    p = rng.random(len(day))
+    df = pd.DataFrame({
+        "TransactionID": np.arange(len(day)),
+        "day": day,
+        "isFraud": (rng.random(len(day)) < p / 4).astype("int64"),
+        "TransactionAmt": rng.lognormal(4, 1, len(day)).astype("float32"),
+        "score": p,
+    })
+    return df, p
+
+
+@pytest.mark.parametrize("k", load_config()["evaluation"]["budgets"])
+def test_friction_zero_gives_the_m2_savings_exactly(k):
+    df, _ = random_day_table([200, 100, 50])
+    alerts = top_k_per_day(df, k)
+    m2 = daily_metrics(df, alerts, review_cost=5)  # called the M2 way, without friction
+    pd.testing.assert_frame_equal(daily_metrics(df, alerts, review_cost=5, friction_cost=0), m2, check_exact=True)
+    # ...and that is still the M2 formula, to the last bit.
+    np.testing.assert_array_equal(m2["savings"], m2["amount_caught"] - 5 * m2["alerts"])
+
+
+@pytest.mark.parametrize("friction", load_config()["evaluation"]["friction_costs"])
+def test_friction_costs_each_false_alert(friction):
+    df, _ = random_day_table([200, 100, 50])
+    alerts = top_k_per_day(df, 100)
+    without = daily_metrics(df, alerts, review_cost=5)
+    with_friction = daily_metrics(df, alerts, review_cost=5, friction_cost=friction)
+    false_alerts = without["alerts"] - without["caught"]
+    assert (with_friction["savings"] - without["savings"]).tolist() == pytest.approx((-friction * false_alerts).tolist())
+    # Only savings change: friction does not touch which alerts are sent or what they catch.
+    pd.testing.assert_frame_equal(with_friction.drop(columns="savings"), without.drop(columns="savings"))
+
+
+@pytest.mark.parametrize("k", load_config()["evaluation"]["budgets"])
+def test_review_cost_moves_policies_a_and_b_by_the_same_amount(k):
+    # At a fixed k both policies send min(k, day size) alerts a day, so each extra dollar of review
+    # cost takes the same amount off both: review cost alone cannot change which of them saves more.
+    df, p = random_day_table([200, 100, 50])
+    policies = {"A": top_k_per_day(df, k), "B": top_k_expected_loss(df, p, k)}
+    assert not policies["A"].equals(policies["B"])  # different alerts, so the check below is not trivial
+    costs = load_config()["evaluation"]["review_costs"]
+    for name, alerts in policies.items():
+        savings = [summarise_days(daily_metrics(df, alerts, review_cost=c))["savings"] for c in costs]
+        moves = [s - savings[0] for s in savings]
+        expected = [-(c - costs[0]) * int(alerts.sum()) for c in costs]
+        assert moves == pytest.approx(expected), name
+    assert policies["A"].sum() == policies["B"].sum() == sum(min(k, n) for n in [200, 100, 50])
+
+
+def test_cost_grid_in_config():
+    ev = load_config()["evaluation"]
+    # The headline setting (review 5, friction 0, as in M2) is one of the 12 grid settings.
+    assert ev["review_cost"] in ev["review_costs"] and ev["friction_cost"] in ev["friction_costs"]
+    assert len(ev["review_costs"]) * len(ev["friction_costs"]) == 12
+    assert min(ev["review_costs"]) > 0 and min(ev["friction_costs"]) == 0
 
 
 def labelled(is_fraud: list[int], score: list[float]) -> pd.DataFrame:

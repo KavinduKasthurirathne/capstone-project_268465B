@@ -7,9 +7,9 @@ transaction level, and again at card level (D19), where several alerts on one
 compromised card count as one card.
 
 The daily functions take the alerts as a True/False column instead of a budget
-k, so they score any policy's alerts: Policy A now, Policies B and C in
-Milestone 3. PR-AUC and ROC-AUC score the whole ranking instead, ignoring days
-and budgets; RQ1 asks whether the two kinds of metric agree.
+k, so they score any policy's alerts: Policies A, B and C (src/evaluation/policy.py).
+PR-AUC and ROC-AUC score the whole ranking instead, ignoring days and budgets;
+RQ1 asks whether the two kinds of metric agree.
 """
 from __future__ import annotations
 
@@ -23,15 +23,21 @@ from src.features.preprocess import LABEL
 UID = "uid"  # the proxy card ID column from stage 2 (D3); a column name, not a setting
 
 
-def daily_metrics(df: pd.DataFrame, alerts: pd.Series, review_cost: float) -> pd.DataFrame:
+def daily_metrics(df: pd.DataFrame, alerts: pd.Series, review_cost: float,
+                  friction_cost: float = 0.0) -> pd.DataFrame:
     """One row per day: alerts sent, frauds, frauds caught, amount caught,
     precision, recall and savings.
 
     precision = caught / alerts sent, not / k, so a day with fewer than k
     transactions is not marked down for alerts it could not send (D9).
     recall = caught / that day's frauds.
-    savings = fraud amount caught - review_cost x alerts sent: every alert
-    costs one review, and a caught fraud is assumed to save its whole amount.
+    savings = fraud amount caught - review_cost x alerts sent
+              - friction_cost x false alerts (D16):
+    every alert costs one review, a caught fraud is assumed to save its whole
+    amount, and an alert on a genuine transaction (alerts - caught) also costs
+    friction: contacting or blocking a real customer. friction_cost defaults
+    to 0, the Milestone 2 setting, and subtracting 0 leaves the Milestone 2
+    savings exactly as they were.
 
     Amounts are added up in float64: the table stores them as float32, which
     keeps only about 7 significant digits, too few for a month's total to the cent.
@@ -48,7 +54,8 @@ def daily_metrics(df: pd.DataFrame, alerts: pd.Series, review_cost: float) -> pd
     daily = per_row.groupby(DAY).sum()
     daily["precision"] = daily["caught"] / daily["alerts"]
     daily["recall"] = daily["caught"] / daily["frauds"]  # 0 / 0 gives NaN on a day with no fraud
-    daily["savings"] = daily["amount_caught"] - review_cost * daily["alerts"]
+    daily["savings"] = (daily["amount_caught"] - review_cost * daily["alerts"]
+                        - friction_cost * (daily["alerts"] - daily["caught"]))
     return daily
 
 

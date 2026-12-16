@@ -77,7 +77,11 @@ calibration:
 # Evaluation (src/evaluation/), from the PDD.
 evaluation:
   budgets: [30, 60, 100, 150]   # daily alert budgets k: how many alerts the analyst team can review per day
-  review_cost: 5                # cost of reviewing one alert, in dollars like TransactionAmt (D6). Swept in Milestone 3.
+  review_cost: 5                # cost of reviewing one alert, in dollars like TransactionAmt (D6). The headline setting
+  friction_cost: 0              # cost of contacting or blocking a genuine customer, per false alert (D16). Headline 0, as in M2
+  # Cost grid for RQ3 (D16): every review cost with every friction cost, 12 settings. Assumed values, not industry facts.
+  review_costs: [2, 5, 10, 25]
+  friction_costs: [0, 5, 20]
 
 # Day-level bootstrap intervals and paired test (src/evaluation/stats.py, D18). The seed is the top-level seed.
 stats:
