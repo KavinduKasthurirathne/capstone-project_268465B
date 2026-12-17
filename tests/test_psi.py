@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.evaluation.psi import bin_edges, bin_shares, psi, psi_table
+from src.evaluation.psi import bin_edges, bin_shares, psi, psi_table, stability_screen
 from src.utils.config import load_config
 
 CFG = load_config()["psi"]
@@ -81,3 +81,17 @@ def test_table_gives_each_column_and_refuses_the_label():
     assert table["stable"] < LARGE < table["moved"]
     with pytest.raises(ValueError, match="label-free"):
         psi_table(reference.assign(isFraud=0), current.assign(isFraud=1), ["moved", "isFraud"], BINS, FLOOR)
+
+
+def test_stability_screen_drops_only_columns_that_moved_more_than_the_threshold():
+    early = pd.DataFrame({"steady": normal(5_000, 0.0, seed=0), "moved": normal(5_000, 0.0, seed=1)})
+    late = pd.DataFrame({"steady": normal(5_000, 0.0, seed=2), "moved": normal(5_000, 1.0, seed=3)})
+    screen = stability_screen(early, late, ["steady", "moved"], BINS, FLOOR, LARGE)
+    assert screen.index.tolist() == ["steady", "moved"]
+    assert screen["psi"].equals(psi_table(early, late, ["steady", "moved"], BINS, FLOOR).rename("psi"))
+    assert screen["dropped"].tolist() == [False, True]
+    # Strictly above: a threshold exactly at a column's PSI keeps it.
+    at_moved = stability_screen(early, late, ["moved"], BINS, FLOOR, screen.loc["moved", "psi"])
+    assert not at_moved.loc["moved", "dropped"]
+    with pytest.raises(ValueError, match="label-free"):
+        stability_screen(early.assign(isFraud=0), late.assign(isFraud=1), ["isFraud"], BINS, FLOOR, LARGE)

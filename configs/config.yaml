@@ -96,6 +96,7 @@ psi:
   bins: 10                      # most bins per column, cut at the reference's deciles; tied deciles merge, so a mostly-zero column gets fewer
   floor: 0.0001                 # an empty bin counts as this share, so ln(current / reference) stays finite
   large_shift: 0.25             # PSI above this is read as a large shift (rule of thumb; Siddiqi, 2006)
+  small_shift: 0.1              # PSI below this is read as a small shift; between the two, moderate (same source)
 
 # RQ4 drift study (src/models/drift.py, D20): a frozen model against one refitted before each block.
 drift:
@@ -106,9 +107,11 @@ drift:
 # Milestone 3 results with intervals (src/evaluation/results.py, step 11.3).
 results:
   decision_k: 100               # the budget in the decision rules of the M3 plan; the other k are sensitivity
+  psi_top: 10                   # PSI section (step 14.3): how many features with the largest PSI are listed
   figures:                      # written to figures_dir, one set per --split
     validation:
       policies: m3_val_policies.png   # RQ3 (step 13.4): savings of Policies A-C against alerts per day, headline costs
+      drift: m3_val_drift.png         # RQ4 (step 14.3): precision@k and PR-AUC by block, frozen vs retrained
 
 # Baseline vs LightGBM comparison on block 4 (src/evaluation/compare.py, step 8.1).
 compare:

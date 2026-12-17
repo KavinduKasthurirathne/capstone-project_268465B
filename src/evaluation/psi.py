@@ -75,3 +75,18 @@ def psi_table(reference: pd.DataFrame, current: pd.DataFrame, columns: list[str]
         raise ValueError(f"PSI is a label-free monitor: {LABEL} cannot be one of its columns")
     return pd.Series({col: psi(reference[col], current[col], n_bins, floor) for col in columns},
                      name="psi", dtype="float64")
+
+
+def stability_screen(early: pd.DataFrame, late: pd.DataFrame, columns: list[str], n_bins: int, floor: float,
+                     threshold: float) -> pd.DataFrame:
+    """PSI of each column between an early and a late period of the training rows, and whether it is dropped (D21).
+
+    A column whose distribution already moved by more than threshold inside
+    the training window is likely to keep moving after it, so a model may age
+    better without it. The early period is the reference. Both periods are
+    training rows, so nothing after the window decides what is dropped, and
+    psi_table refuses the label. One row per column: its PSI and `dropped`
+    (PSI strictly above threshold).
+    """
+    table = psi_table(early, late, columns, n_bins, floor)
+    return pd.DataFrame({"psi": table, "dropped": table > threshold})

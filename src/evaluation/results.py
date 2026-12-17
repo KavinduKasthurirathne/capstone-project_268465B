@@ -12,11 +12,15 @@ files) and refits nothing. The values on the window are the stage 3 ones
 interval around each value and around each difference between two scorings,
 the RQ1 and RQ2 decision rules from the M3 plan, and the card-level metrics
 (D19). Every number is a *validation* result on block 4. The final test
-(blocks 5-6) is added as --split test at step 15.1, and later steps add the
-RQ4 section.
+(blocks 5-6) is added as --split test at step 15.1.
 
 RQ3 (step 13.4) also reads the saved Platt calibrator (step 13.1) and runs
 Policies A, B and C on the LightGBM scores over the cost grid (D15, D16).
+
+RQ4 (step 14.3) reads the drift rehearsal (python -m src.models.drift
+--rehearsal): the frozen and retrained scores on blocks 3-4 and the PSI of
+every feature (D20, D21). Block 4's retrained model is the M2 LightGBM, so its
+scores must equal stage 3's before anything is computed.
 """
 from __future__ import annotations
 
@@ -33,15 +37,19 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 from sklearn.metrics import brier_score_loss
 
+from src.data.load import KEY
 from src.evaluation import compare
 from src.evaluation.compare import BASELINE, IMPROVED
 from src.evaluation.metrics import (UID, budget_results, daily_card_metrics, daily_metrics, ranking_metrics,
                                     summarise_card_days, summarise_days)
 from src.evaluation.policy import DAY, SCORE, flag_expected_loss, top_k_expected_loss, top_k_per_day
+from src.evaluation.psi import psi
 from src.evaluation.stats import (day_counts, interval, resample_mean, resample_ranking, resample_sum,
                                   wilcoxon_p)
+from src.features.engineer import AMOUNT
 from src.features.preprocess import LABEL
 from src.models.calibrate import calibrate, daily_frauds, fit_end_day, reliability_table
+from src.models.drift import BLOCK
 from src.utils.config import load_config, set_seed
 
 logger = logging.getLogger(__name__)
@@ -68,6 +76,11 @@ RQ3_METRICS = ["precision_at_k", "recall_at_k", "savings"]
 # Blue and orange as in the M2 figures, plus aqua: every pair passed a colour-blindness check.
 # Aqua is light on white, so Policy C's point also gets a text label.
 POLICY_COLORS = {POLICY_A: "#2a78d6", POLICY_B: "#eb6834", POLICY_C: "#00b894"}
+# RQ4 (D20): the two arms, which are also the score columns of the drift scores file, in the same blue and orange.
+FROZEN, RETRAINED = "frozen", "retrained"
+NAMES |= {FROZEN: "Frozen LightGBM", RETRAINED: "Retrained LightGBM"}
+ARM_COLORS = {FROZEN: "#2a78d6", RETRAINED: "#eb6834"}
+DRIFT_RUNS = {"validation": "rehearsal"}  # the drift run behind each split; "test" (blocks 4-6) comes at step 15.1
 
 
 def check_cards(scores: dict[str, pd.DataFrame]) -> None:
@@ -595,6 +608,278 @@ def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str) -
     return "\n".join(lines)
 
 
+def load_drift(cfg: dict, split: str, stage3: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The drift run's scores and feature PSI (step 14.3a), read, not refitted.
+
+    On the tune block (block 4) the retrained arm was fitted on exactly the M2
+    training rows, so its scores must equal stage 3's LightGBM scores, value
+    for value, on the same rows. Otherwise one of the files is left over from
+    another run, and the script stops before computing anything.
+    """
+    run = DRIFT_RUNS[split]
+    processed, files = cfg["paths"]["processed_dir"], cfg["files"]
+    drift = pd.read_parquet(processed / files["drift_scores"].format(run=run))
+    feature_psi = pd.read_csv(processed / files["drift_psi"].format(run=run), index_col="feature",
+                              float_precision="round_trip")
+    feature_psi.columns = feature_psi.columns.astype(int)  # block numbers
+    tune = drift[drift[BLOCK].isin(cfg["split"]["tune_blocks"])].reset_index(drop=True)
+    rows = [KEY, DAY, LABEL, AMOUNT]
+    if not (tune[rows].equals(stage3[rows]) and np.array_equal(tune[RETRAINED], stage3[SCORE])):
+        raise ValueError(f"The {run} drift scores do not reproduce stage 3's {cfg['drift']['model']} scores on "
+                         f"the tune block; rerun python -m src.models.drift --{run}")
+    return drift, feature_psi
+
+
+def arm_values(rows: pd.DataFrame, arms: list[str], cfg: dict) -> tuple[dict, dict]:
+    """Each arm's metrics on these rows, all resampled with the same drawn days, so they are paired (D18)."""
+    evaluation, stats = cfg["evaluation"], cfg["stats"]
+    counts = day_counts(rows[DAY], stats["n_resamples"], cfg["seed"])
+    values, resampled = {}, {}
+    for arm in arms:
+        start = time.perf_counter()
+        values[arm], resampled[arm] = metric_values(rows.assign(**{SCORE: rows[arm]}), evaluation["budgets"],
+                                                    evaluation["review_cost"], counts)
+        logger.info("%s on days %d-%d: %d resamples in %.0f s", arm, rows[DAY].min(), rows[DAY].max(),
+                    len(counts), time.perf_counter() - start)
+    return values, resampled
+
+
+def month_table(drift: pd.DataFrame, by_block: dict, cfg: dict) -> pd.DataFrame:
+    """One row per block and arm: the block's fraud rate, and PR-AUC, ROC-AUC and precision at the
+    decision k, each with its interval from that block's own days.
+
+    Precision@k is also given as a share of the block's perfect-ranking
+    ceiling (D20): a month with fewer frauds caps precision@k lower for any
+    model, so the share separates decay from a month simply having fewer frauds.
+    """
+    level, k = cfg["stats"]["level"], cfg["results"]["decision_k"]
+    rows = []
+    for block, (values, resampled) in by_block.items():
+        block_rows = drift[drift[BLOCK] == block]
+        ceiling = budget_results(compare.perfect_scores(block_rows), [k],
+                                 cfg["evaluation"]["review_cost"])["precision_at_k"].item()
+        for arm in values:
+            row = {"block": block, "arm": arm, "first_day": block_rows[DAY].min(), "last_day": block_rows[DAY].max(),
+                   "fraud_rate": block_rows[LABEL].mean(), "ceiling": ceiling}
+            for metric, key in [("pr_auc", ("pr_auc", None)), ("roc_auc", ("roc_auc", None)),
+                                ("precision_at_k", ("precision_at_k", k))]:
+                row[metric] = values[arm][key]
+                row[f"{metric}_low"], row[f"{metric}_high"] = interval(resampled[arm][key], level)
+            row["share_of_ceiling"] = row["precision_at_k"] / ceiling
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def psi_bands(feature_psi: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """Per block, how many features show a small, moderate or large shift (D21), and the median and largest PSI.
+
+    Bands: below small_shift; from small_shift to large_shift, both included; above large_shift.
+    """
+    small, large = cfg["psi"]["small_shift"], cfg["psi"]["large_shift"]
+    return pd.DataFrame([{"block": block, "small": int((col < small).sum()),
+                          "moderate": int(col.between(small, large).sum()), "large": int((col > large).sum()),
+                          "median": col.median(), "max": col.max()}
+                         for block, col in feature_psi.items()])
+
+
+def rq4_results(drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict) -> dict:
+    """Everything the RQ4 and PSI sections need, from the drift scores and the feature PSI.
+
+    The first block has only the frozen arm: there the retrained model IS the
+    frozen one (D20). Recovery is retrained - frozen on the rows of every later
+    block together (block 4 in the rehearsal, blocks 5-6 in the final test, as
+    the decision rule asks), paired on the same drawn days.
+    """
+    blocks = sorted(drift[BLOCK].unique())
+    later = blocks[1:]
+    by_block = {block: arm_values(drift[drift[BLOCK] == block], [FROZEN] if block == blocks[0] else [FROZEN, RETRAINED],
+                                  cfg)
+                for block in blocks}
+    later_rows = drift[drift[BLOCK].isin(later)]
+    # With one later block its rows and drawn days are those of by_block, so its values are reused.
+    values, resampled = by_block[later[0]] if len(later) == 1 else arm_values(later_rows, [FROZEN, RETRAINED], cfg)
+    evaluation, level = cfg["evaluation"], cfg["stats"]["level"]
+    recovery = paired_table(values, resampled, level, evaluation["budgets"], FROZEN, RETRAINED, TRANSACTION_METRICS)
+    recovery["wilcoxon_p"] = wilcoxon_column(recovery, later_rows.assign(**{SCORE: later_rows[FROZEN]}),
+                                             later_rows.assign(**{SCORE: later_rows[RETRAINED]}),
+                                             evaluation["review_cost"])
+    # The score's PSI: the frozen model's scores on its first block are the reference (D21 deviation, step 14.3a).
+    first_scores = drift.loc[drift[BLOCK] == blocks[0], FROZEN]
+    score_psi = pd.Series({block: psi(first_scores, drift.loc[drift[BLOCK] == block, FROZEN],
+                                      cfg["psi"]["bins"], cfg["psi"]["floor"]) for block in later}, name="psi")
+    return {"rq4": recovery, "rq4_months": month_table(drift, by_block, cfg),
+            "psi_bands": psi_bands(feature_psi, cfg), "score_psi": score_psi}
+
+
+def blocks_text(blocks: list[int]) -> str:
+    """'block 4' or 'blocks 5-6'."""
+    return f"block {blocks[0]}" if len(blocks) == 1 else f"blocks {blocks[0]}-{blocks[-1]}"
+
+
+def rq4_answer(table: pd.DataFrame, k: int, window: str) -> str:
+    """The RQ4 decision rule from the M3 plan, in words: retraining recovers performance if the
+    retrained - frozen precision@k interval is above 0. PR-AUC is the second measure."""
+    row, pr_auc = difference_row(table, "precision_at_k", k), difference_row(table, "pr_auc")
+    verdict = {"above": "the interval is above 0, so retraining recovers performance",
+               "below": "the interval is below 0, so retraining makes the model measurably worse",
+               "includes": "the interval includes 0, so retraining recovers no measurable performance"}
+    pr_auc_side = {"above": "is above 0", "below": "is below 0", "includes": "includes 0"}
+    return (f"Retrained - frozen precision@{k} on {window} = "
+            f"{with_interval(row['difference'], row['difference_low'], row['difference_high'], '+.3f')}: "
+            f"{verdict[side_of_zero(row)]}. PR-AUC, the second measure: "
+            f"{with_interval(pr_auc['difference'], pr_auc['difference_low'], pr_auc['difference_high'], '+.4f')}, "
+            f"which {pr_auc_side[side_of_zero(pr_auc)]}.")
+
+
+def format_months(months: pd.DataFrame, k: int) -> pd.DataFrame:
+    """The by-month table as text."""
+    rows = []
+    for row in months.to_dict("records"):
+        text = {"Block": str(row["block"]), "Days": f"{row['first_day']}-{row['last_day']}", "Model": NAMES[row["arm"]],
+                "Fraud rate": format(row["fraud_rate"], ".2%")}
+        for metric in ["pr_auc", "roc_auc", "precision_at_k"]:
+            label = f"Precision@{k}" if metric == "precision_at_k" else LABELS[metric]
+            text[label] = with_interval(row[metric], row[f"{metric}_low"], row[f"{metric}_high"], DECIMALS[metric])
+        text[f"Ceiling@{k}"] = format(row["ceiling"], ".3f")
+        text["Share of ceiling"] = format(row["share_of_ceiling"], ".1%")
+        rows.append(text)
+    return pd.DataFrame(rows)
+
+
+def format_psi_bands(bands: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    small, large = cfg["psi"]["small_shift"], cfg["psi"]["large_shift"]
+    return pd.DataFrame([{"Block": str(row["block"]), f"Below {small:g}": row["small"],
+                          f"{small:g} to {large:g}": row["moderate"], f"Above {large:g}": row["large"],
+                          "Median": format(row["median"], ".4f"), "Largest": format(row["max"], ".4f")}
+                         for row in bands.to_dict("records")])
+
+
+def format_top_features(feature_psi: pd.DataFrame, n: int) -> pd.DataFrame:
+    """The n features with the largest PSI in the last block, with their PSI in every block."""
+    top = feature_psi.sort_values(feature_psi.columns[-1], ascending=False, kind="stable").head(n)
+    return pd.DataFrame([{"Feature": feature, **{f"Block {block}": format(value, ".4f") for block, value in row.items()}}
+                         for feature, row in top.iterrows()])
+
+
+def plot_drift(months: pd.DataFrame, k: int, title: str, path: Path) -> None:
+    """RQ4 figure: precision@k and PR-AUC by block, frozen and retrained, with 95% intervals.
+
+    Two panels, not two y-axes: the measures have different scales. The
+    retrained line starts on the first block's frozen point, because there the
+    two are the same model; its markers are on the later blocks only. On the
+    later blocks the two arms are moved a little apart so their interval bars
+    do not hide each other. The legend sits below the panels, clear of the data.
+    """
+    fig = Figure(figsize=(8, 3.9), layout="constrained")
+    axes = fig.subplots(1, 2)
+    blocks = months["block"].unique()
+    frozen = months[months["arm"] == FROZEN].set_index("block")
+    retrained = pd.concat([frozen.iloc[[0]], months[months["arm"] == RETRAINED].set_index("block")])
+    apart = 0.04  # in blocks
+    for ax, metric, label in [(axes[0], "precision_at_k", f"Precision@{k} (mean over days)"),
+                              (axes[1], "pr_auc", "PR-AUC")]:
+        for arm, rows, marker in [(FROZEN, frozen, "o"), (RETRAINED, retrained, "s")]:
+            x = rows.index.to_numpy(dtype=float) + (apart if arm == RETRAINED else -apart)
+            x[0] = blocks[0] - apart  # both arms start on the same point
+            value, low, high = (rows[c].to_numpy() for c in [metric, f"{metric}_low", f"{metric}_high"])
+            shown = slice(None) if arm == FROZEN else slice(1, None)  # retrained: no marker on the first block
+            ax.plot(x, value, color=ARM_COLORS[arm], linewidth=2, label=NAMES[arm])
+            ax.errorbar(x[shown], value[shown], yerr=np.vstack([value - low, high - value])[:, shown], fmt=marker,
+                        color=ARM_COLORS[arm], markersize=7, capsize=3)
+        ax.set_xticks(blocks, [f"Block {b}" for b in blocks])
+        ax.set_xlim(blocks[0] - 0.4, blocks[-1] + 0.4)
+        ax.set_title(label, fontsize=10)
+        compare._tidy(ax)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncol=2, frameon=False)
+    fig.suptitle(title, fontsize=11)
+    fig.savefig(path, dpi=150)
+
+
+def rq4_markdown(rq4: dict, drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict, figure_link: str) -> str:
+    """The text of the RQ4 and PSI sections, appended to the results file after RQ3."""
+    k, split_cfg = cfg["results"]["decision_k"], cfg["split"]
+    gap, tune = split_cfg["gap_days"], split_cfg["tune_blocks"][0]
+    blocks = sorted(drift[BLOCK].unique())
+    first, later = blocks[0], blocks[1:]
+    first_day = {block: drift.loc[drift[BLOCK] == block, DAY].min() for block in blocks}
+    frozen_last = first_day[first] - gap - 1
+    retrained_windows = ", ".join(f"days 0-{first_day[block] - gap - 1} for block {block}" for block in later)
+    final_blocks = cfg["drift"]["eval_blocks"]
+    final_frozen_last = (final_blocks[0] - 1) * split_cfg["block_days"] - gap - 1
+    m2_last = (tune - 1) * split_cfg["block_days"] - gap - 1  # the last day of the M2 training rows
+    months, review = rq4["rq4_months"], cfg["evaluation"]["review_cost"]
+    frozen = months[months["arm"] == FROZEN].set_index("block")
+
+    def by_block(metric: str, decimals: str) -> str:
+        return " -> ".join(format(frozen.loc[block, metric], decimals) for block in blocks)
+
+    decay = (f"precision@{k} {by_block('precision_at_k', '.3f')} (share of ceiling "
+             f"{by_block('share_of_ceiling', '.1%')}), PR-AUC {by_block('pr_auc', '.4f')}, "
+             f"ROC-AUC {by_block('roc_auc', '.4f')}")
+    psi_cfg = cfg["psi"]
+    score_psi = ", ".join(f"block {block}: {value:.4f}" for block, value in rq4["score_psi"].items())
+    lines = [
+        "",
+        "## RQ4: how fast does a frozen model decay, and how much does retraining recover? (D20)",
+        "",
+        f"**Rehearsal on validation data, not the answer to RQ4.** Frozen: LightGBM fitted once on days "
+        f"0-{frozen_last} and used unchanged on {blocks_text(blocks)}. Retrained: before each later block, the "
+        f"preprocessing state and the model are refitted from scratch on every day up to the {gap}-day gap "
+        f"({retrained_windows}). On block {first} the retrained model is the frozen one. Days "
+        f"{first_day[first]}-{m2_last} of block {first} are Milestone 2 training rows, but this frozen model never "
+        f"saw them. Block {tune}'s retrained model is the "
+        "Milestone 2 LightGBM: the script stops unless its scores equal stage 3's exactly. RQ4 is answered on the "
+        f"final test ({blocks_text(final_blocks)}, frozen on days 0-{final_frozen_last}). Both arms use the D11 "
+        "settings, with D2 early stopping inside their own window. Policy A (each day's top k by score), review "
+        f"cost ${review} per alert.",
+        "",
+        "### By month",
+        "",
+        compare.markdown_table(format_months(months, k)),
+        "",
+        f"Each value with its {cfg['stats']['level']:.0%} interval from a bootstrap of that block's own days. "
+        f"Ceiling@{k}: a perfect ranking's precision@{k} on that block, below 1 on days with fewer than {k} frauds. "
+        f"Share of ceiling = precision@{k} / ceiling, so a month with fewer frauds does not look like decay. "
+        "Different months hold different transactions, so a change from one month to the next is not a paired "
+        "difference and gets no interval.",
+        "",
+        f"Frozen model, {blocks_text(blocks)}: {decay}.",
+        "",
+        f"### Recovery: retrained - frozen on the same rows ({blocks_text(later)})",
+        "",
+        compare.markdown_table(format_paired(rq4["rq4"], TRANSACTION_METRICS, FROZEN, RETRAINED)),
+        "",
+        "Difference = retrained - frozen, both scoring the same transactions on the same drawn days (D18), so "
+        "the month's own difficulty and fraud rate cancel out.",
+        "",
+        f"**Decision rule (M3 plan), rehearsed on {blocks_text(later)}.** "
+        f"{rq4_answer(rq4['rq4'], k, blocks_text(later))}",
+        "",
+        f"![Frozen and retrained LightGBM by month]({figure_link})",
+        "",
+        "## Drift monitor: PSI (D21)",
+        "",
+        f"Population Stability Index of each of the frozen model's {len(feature_psi)} features, encoded as the "
+        f"frozen model sees them, between its training window (days 0-{frozen_last}) and each block. Labels are not "
+        f"used. Up to {psi_cfg['bins']} bins at the training window's deciles, missing values in a bin of their own; "
+        "tied deciles merge, so a mostly-zero column (most V and C columns) gets two or three bins and its PSI "
+        f"sees only shifts between zero, non-zero and missing. Below {psi_cfg['small_shift']:g}: small shift; above "
+        f"{psi_cfg['large_shift']:g}: large (rules of thumb; Siddiqi, 2006).",
+        "",
+        compare.markdown_table(format_psi_bands(rq4["psi_bands"], cfg)),
+        "",
+        f"The {cfg['results']['psi_top']} features with the largest PSI in block {blocks[-1]}:",
+        "",
+        compare.markdown_table(format_top_features(feature_psi, cfg["results"]["psi_top"])),
+        "",
+        f"The frozen model's score, against its own scores on block {first} (the first block it scored, as the "
+        f"reference): {score_psi}. The reference is not the training rows, whose scores are in-sample (a deviation "
+        "from D21, logged in the M3 plan).",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers: dict[str, str],
                     scored: pd.DataFrame, window: str, split: str, cfg: dict) -> str:
     """The text of the results file. tables and answers are keyed as PAIRS."""
@@ -677,6 +962,8 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
     return the paired tables (numbers, not text), keyed as PAIRS."""
     results, scores = compare.load_inputs(cfg, SCORED_MODELS)  # same rows in every file; each reproduces its CSV
     check_cards(scores)
+    # Checked now, so a stale drift file stops the script before the long bootstrap.
+    drift, feature_psi = load_drift(cfg, split, scores[cfg["drift"]["model"]])
     evaluation, stats = cfg["evaluation"], cfg["stats"]
     budgets, review_cost = evaluation["budgets"], evaluation["review_cost"]
     scores[RANDOM] = random_scores(scores[BASELINE], cfg["seed"])
@@ -712,10 +999,19 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
     link = Path(os.path.relpath(figure, reports_dir)).as_posix()  # relative, so it works on GitHub and in a clone
     text += rq3_markdown(rq3, scores[cfg["calibration"]["model"]], cfg, link)
 
+    # RQ4 (D20) and the PSI monitor (D21): the drift run's two arms and its feature PSI.
+    start = time.perf_counter()
+    rq4 = rq4_results(drift, feature_psi, cfg)
+    figure = figures_dir / cfg["results"]["figures"][split]["drift"]
+    plot_drift(rq4["rq4_months"], cfg["results"]["decision_k"],
+               f"Frozen vs retrained LightGBM by block ({DRIFT_RUNS[split]} on {split} data)", figure)
+    logger.info("RQ4 in %.0f s; saved %s", time.perf_counter() - start, figure)
+    text += rq4_markdown(rq4, drift, feature_psi, cfg, Path(os.path.relpath(figure, reports_dir)).as_posix())
+
     out = reports_dir / cfg["files"][REPORT_FILES[split]]
     out.write_text(text, encoding="utf-8")
     logger.info("saved %s", out)
-    return tables | {name: rq3[name] for name in ["rq3", "rq3_friction", "rq3_c", "rq3_points"]}
+    return tables | {name: rq3[name] for name in ["rq3", "rq3_friction", "rq3_c", "rq3_points"]} | rq4
 
 
 def main() -> None:

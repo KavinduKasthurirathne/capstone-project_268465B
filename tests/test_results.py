@@ -9,8 +9,9 @@ from scipy.special import expit
 from src.evaluation.metrics import (budget_results, daily_card_metrics, daily_metrics, ranking_metrics,
                                     summarise_card_days, summarise_days)
 from src.evaluation.policy import flag_expected_loss, top_k_expected_loss, top_k_per_day
-from src.evaluation.results import (anomaly_answer, random_scores, rq1_answer, rq2_answer, rq3_answer, room_table,
-                                    with_interval, write_results)
+from src.evaluation.psi import psi
+from src.evaluation.results import (anomaly_answer, random_scores, rq1_answer, rq2_answer, rq3_answer, rq4_answer,
+                                    room_table, with_interval, write_results)
 from src.models.calibrate import calibrate, run_calibration
 
 BUDGETS = [2, 5]
@@ -25,6 +26,48 @@ def save_model(processed, reports, model: str, scored: pd.DataFrame) -> None:
     results.to_csv(reports / f"results_{model}.csv", index=False)
 
 
+DRIFT_COLUMNS = ["TransactionID", "day", "isFraud", "TransactionAmt", "uid", "block", "frozen", "retrained"]
+PSI_FEATURES = [f"f{i}" for i in range(12)]
+
+
+def block_rows(first_id: int, first_day: int, block: int, rng, fraud_rate: float = 0.25) -> pd.DataFrame:
+    """8 days of 30 unscored transactions on 12 cards in one block."""
+    n = 240
+    return pd.DataFrame({
+        "TransactionID": np.arange(first_id, first_id + n),
+        "day": np.repeat(np.arange(first_day, first_day + 8), 30),
+        "isFraud": (rng.random(n) < fraud_rate).astype("int8"),
+        "TransactionAmt": rng.uniform(5, 500, size=n).astype("float32"),
+        "uid": pd.Series(rng.choice([f"card{i}" for i in range(12)], size=n), dtype="category"),
+        "block": block,
+    })
+
+
+def save_drift(processed, blocks: list[pd.DataFrame]) -> None:
+    """The drift run's two files, as step 14.3a saves them: the scores of both arms, and a feature PSI
+    table (12 made-up features, one column per block, across the three PSI bands). The first block's
+    values are 0, 0.05, ..., 0.55: two of them sit exactly on the band edges 0.1 and 0.25. Each later
+    block's values are a multiple of them."""
+    pd.concat(blocks, ignore_index=True)[DRIFT_COLUMNS].to_parquet(processed / "drift_scores_rehearsal.parquet",
+                                                                    index=False)
+    numbers = sorted({int(b["block"].iloc[0]) for b in blocks})
+    base = np.arange(len(PSI_FEATURES)) * 0.05
+    psi_values = {block: base * (i + 1) for i, block in enumerate(numbers)}
+    pd.DataFrame(psi_values, index=pd.Index(PSI_FEATURES, name="feature")).to_csv(processed / "drift_psi_rehearsal.csv")
+
+
+def rehearsal_blocks(lgbm: pd.DataFrame, rng) -> list[pd.DataFrame]:
+    """Block 3 (days 50-57, blocks of 25 days), where retrained = frozen, and block 4: exactly the stage 3
+    rows, with the LightGBM scores as the retrained arm (the M2 model, as on the real data) and a
+    noisier frozen arm. Block 3 has about 3 frauds a day, fewer than k = 5, so its perfect-ranking
+    ceiling is below 1."""
+    block3 = block_rows(1001, 50, 3, rng, fraud_rate=0.1)
+    frozen3 = expit(block3["isFraud"] + 0.5 * rng.normal(size=len(block3)))
+    block4 = lgbm.drop(columns="score").assign(block=4, retrained=lgbm["score"],
+                                               frozen=expit(lgbm["isFraud"] + 0.8 * rng.normal(size=len(lgbm))))
+    return [block3.assign(frozen=frozen3, retrained=frozen3), block4]
+
+
 def make_cfg(tmp_path) -> dict:
     """Score files and results tables for all four stage 3 models, and a config dict pointing at them.
 
@@ -37,7 +80,8 @@ def make_cfg(tmp_path) -> dict:
 
     Block 4 is days 75-99 here (blocks of 25 days) with a 4-day gap, so the
     calibrator is fitted on days 90-95 and checked on days 96-97. It is fitted
-    and saved by step 13.1's own entry point.
+    and saved by step 13.1's own entry point. The drift rehearsal's files hold
+    blocks 3 and 4, so its frozen window would be days 0-45.
     """
     rng = np.random.default_rng(0)
     n = 240
@@ -54,17 +98,22 @@ def make_cfg(tmp_path) -> dict:
     reports.mkdir()
     for model, noise in [("baseline", 1.0), ("lgbm", 0.3), ("lgbm_if", 0.25), ("iforest", 2.0)]:
         save_model(processed, reports, model, rows.assign(score=expit(fraud + noise * rng.normal(size=n))))
+    save_drift(processed, rehearsal_blocks(pd.read_parquet(processed / "scores_lgbm.parquet"), rng))
     cfg = {
         "seed": 42,
         "paths": {"processed_dir": processed, "reports_dir": reports, "figures_dir": reports / "figures"},
         "files": {"results": "results_{model}.csv", "scores": "scores_{model}.parquet",
-                  "validation_report": "m3_validation.md", "calibrator": "calibrator.json"},
+                  "validation_report": "m3_validation.md", "calibrator": "calibrator.json",
+                  "drift_scores": "drift_scores_{run}.parquet", "drift_psi": "drift_psi_{run}.csv"},
         "split": {"tune_blocks": [4], "block_days": 25, "gap_days": 4},
         "calibration": {"model": "lgbm", "bins": 10},
         "evaluation": {"budgets": BUDGETS, "review_cost": 5, "friction_cost": 0,
                        "review_costs": [2, 5], "friction_costs": [0, 20]},
         "stats": {"n_resamples": 50, "level": 0.95},
-        "results": {"decision_k": 5, "figures": {"validation": {"policies": "m3_val_policies.png"}}},
+        "drift": {"model": "lgbm", "eval_blocks": [4, 5, 6], "rehearsal_blocks": [3, 4]},
+        "psi": {"bins": 10, "floor": 0.0001, "large_shift": 0.25, "small_shift": 0.1},
+        "results": {"decision_k": 5, "psi_top": 5,
+                    "figures": {"validation": {"policies": "m3_val_policies.png", "drift": "m3_val_drift.png"}}},
     }
     run_calibration(cfg)
     return cfg
@@ -100,10 +149,12 @@ def test_second_run_is_byte_identical_and_reads_saved_files_only(tmp_path):
     inputs = {path.name: path.read_bytes() for path in processed.iterdir()}
     write_results(cfg, "validation")
     first = (tmp_path / "reports" / "m3_validation.md").read_bytes()
-    figure = (tmp_path / "reports" / "figures" / "m3_val_policies.png").read_bytes()
+    figures = {name: (tmp_path / "reports" / "figures" / name).read_bytes()
+               for name in ["m3_val_policies.png", "m3_val_drift.png"]}
     write_results(cfg, "validation")
     assert (tmp_path / "reports" / "m3_validation.md").read_bytes() == first
-    assert (tmp_path / "reports" / "figures" / "m3_val_policies.png").read_bytes() == figure
+    for name, figure in figures.items():
+        assert (tmp_path / "reports" / "figures" / name).read_bytes() == figure
     # The score files are only read: none changed and none was added.
     assert {path.name: path.read_bytes() for path in processed.iterdir()} == inputs
 
@@ -113,6 +164,8 @@ def test_identical_models_differ_by_exactly_zero(tmp_path):
     baseline = pd.read_parquet(tmp_path / "processed" / "scores_baseline.parquet")
     save_model(tmp_path / "processed", tmp_path / "reports", "lgbm", baseline)
     save_model(tmp_path / "processed", tmp_path / "reports", "lgbm_if", baseline)
+    # The drift file's block 4 must match the new LightGBM scores, or RQ4 rightly stops the script.
+    save_drift(tmp_path / "processed", rehearsal_blocks(baseline, np.random.default_rng(0)))
     tables = write_results(cfg, "validation")
     for table in [tables["rq1"], tables["rq2"]]:
         assert (table[["difference", "difference_low", "difference_high"]] == 0).all().all()
@@ -330,3 +383,132 @@ def test_rq3_answer_worked_by_hand():
             "so Policy B (expected loss) saves more. Precision@1 changes by -0.200 [-0.300 to -0.100].") == above
     assert "so Policy A (score) saves more" in rq3_answer(savings_table(-2500, -500), k=1)
     assert "so neither policy saves more" in rq3_answer(savings_table(-500, 2500), k=1)
+
+
+# --- RQ4: frozen vs retrained, and the PSI monitor (step 14.3) ---
+
+def read_drift(tmp_path) -> pd.DataFrame:
+    return pd.read_parquet(tmp_path / "processed" / "drift_scores_rehearsal.parquet")
+
+
+def as_scored(rows: pd.DataFrame, arm: str) -> pd.DataFrame:
+    return rows.assign(score=rows[arm])
+
+
+@pytest.mark.parametrize("change", ["score", "rows"])
+def test_rq4_drift_file_must_reproduce_stage3_on_the_tune_block(tmp_path, change):
+    cfg = make_cfg(tmp_path)
+    drift = read_drift(tmp_path)
+    block4 = drift["block"] == 4
+    if change == "score":  # one score off in the last digit
+        drift.loc[drift.index[block4][0], "retrained"] = np.nextafter(drift.loc[drift.index[block4][0], "retrained"], 2)
+    else:  # the same scores on a different amount
+        drift.loc[drift.index[block4][0], "TransactionAmt"] += 1
+    drift.to_parquet(tmp_path / "processed" / "drift_scores_rehearsal.parquet", index=False)
+    with pytest.raises(ValueError, match="do not reproduce stage 3's lgbm scores"):
+        write_results(cfg, "validation")
+    assert not (tmp_path / "reports" / "m3_validation.md").exists()  # stopped before writing anything
+
+
+def test_rq4_values_equal_the_metrics_computed_directly(tmp_path):
+    cfg = make_cfg(tmp_path)
+    tables = write_results(cfg, "validation")
+    months, recovery = tables["rq4_months"], tables["rq4"]
+    drift = read_drift(tmp_path)
+    # Block 3 has only the frozen arm; block 4 has both.
+    assert list(zip(months["block"], months["arm"])) == [(3, "frozen"), (4, "frozen"), (4, "retrained")]
+    assert months.loc[0, "ceiling"] < 1  # block 3 has days with fewer frauds than k, so the share is not the value
+    for row in months.to_dict("records"):
+        rows = as_scored(drift[drift["block"] == row["block"]], row["arm"])
+        ranking = ranking_metrics(rows)
+        assert row["pr_auc"] == ranking["pr_auc"] and row["roc_auc"] == ranking["roc_auc"]
+        assert row["precision_at_k"] == budget_results(rows, [5], review_cost=5)["precision_at_k"].item()
+        ceiling = budget_results(rows.assign(score=rows["isFraud"]), [5], review_cost=5)["precision_at_k"].item()
+        assert row["ceiling"] == ceiling and row["share_of_ceiling"] == pytest.approx(row["precision_at_k"] / ceiling)
+        assert row["fraud_rate"] == rows["isFraud"].mean()
+        assert row["pr_auc_low"] <= row["pr_auc"] <= row["pr_auc_high"]
+    # Block 4's retrained row is stage 3's LightGBM.
+    saved = pd.read_csv(tmp_path / "reports" / "results_lgbm.csv").set_index("k")
+    retrained = months[months["arm"] == "retrained"].iloc[0]
+    assert retrained["precision_at_k"] == pytest.approx(saved.loc[5, "precision_at_k"], rel=1e-12)
+    assert retrained["pr_auc"] == pytest.approx(saved["pr_auc"].iloc[0], rel=1e-12)
+    # Recovery: retrained - frozen on block 4's rows, paired; Wilcoxon on the precision@k rows only.
+    block4 = drift[drift["block"] == 4]
+    for k in BUDGETS:
+        direct = [budget_results(as_scored(block4, arm), [k], review_cost=5)["precision_at_k"].item()
+                  for arm in ["frozen", "retrained"]]
+        row = recovery[(recovery["metric"] == "precision_at_k") & (recovery["k"] == k)]
+        assert row["difference"].item() == pytest.approx(direct[1] - direct[0])
+    assert recovery["wilcoxon_p"].notna().tolist() == (recovery["metric"] == "precision_at_k").tolist()
+    # The month table's block-4 values and the recovery table's are the same numbers (reused, not recomputed).
+    pr_auc = recovery[recovery["metric"] == "pr_auc"].iloc[0]
+    assert pr_auc["frozen"] == months.loc[1, "pr_auc"] and pr_auc["retrained_low"] == months.loc[2, "pr_auc_low"]
+
+
+def test_rq4_with_two_later_blocks_pairs_them_together(tmp_path):
+    # The final test's shape: block 4 first (retrained = frozen = the M2 LightGBM), then blocks 5 and 6.
+    cfg = make_cfg(tmp_path)
+    rng = np.random.default_rng(1)
+    lgbm = pd.read_parquet(tmp_path / "processed" / "scores_lgbm.parquet")
+    blocks = [lgbm.drop(columns="score").assign(block=4, frozen=lgbm["score"], retrained=lgbm["score"])]
+    for block, first_day, first_id in [(5, 100, 2001), (6, 125, 3001)]:
+        rows = block_rows(first_id, first_day, block, rng)
+        blocks.append(rows.assign(frozen=expit(rows["isFraud"] + 0.8 * rng.normal(size=len(rows))),
+                                  retrained=expit(rows["isFraud"] + 0.4 * rng.normal(size=len(rows)))))
+    save_drift(tmp_path / "processed", blocks)
+    tables = write_results(cfg, "validation")
+    assert list(zip(tables["rq4_months"]["block"], tables["rq4_months"]["arm"])) == [
+        (4, "frozen"), (5, "frozen"), (5, "retrained"), (6, "frozen"), (6, "retrained")]
+    later = pd.concat(blocks[1:])
+    pr_auc = tables["rq4"][tables["rq4"]["metric"] == "pr_auc"].iloc[0]
+    assert pr_auc["frozen"] == ranking_metrics(as_scored(later, "frozen"))["pr_auc"]
+    assert pr_auc["retrained"] == ranking_metrics(as_scored(later, "retrained"))["pr_auc"]
+    assert tables["score_psi"].index.tolist() == [5, 6]
+    text = (tmp_path / "reports" / "m3_validation.md").read_text(encoding="utf-8")
+    assert "### Recovery: retrained - frozen on the same rows (blocks 5-6)" in text
+
+
+def test_psi_section_numbers(tmp_path):
+    cfg = make_cfg(tmp_path)
+    tables = write_results(cfg, "validation")
+    feature_psi = pd.read_csv(tmp_path / "processed" / "drift_psi_rehearsal.csv", index_col="feature")
+    bands = tables["psi_bands"].set_index("block")
+    assert {0.1, 0.25} <= set(feature_psi["3"])  # values exactly on the band edges count, as "moderate"
+    for block in [3, 4]:
+        values = feature_psi[str(block)]
+        assert bands.loc[block, ["small", "moderate", "large"]].sum() == len(PSI_FEATURES)  # every feature in one band
+        assert bands.loc[block, "large"] == (values > 0.25).sum() and bands.loc[block, "small"] == (values < 0.1).sum()
+        assert bands.loc[block, "max"] == values.max()
+    # The score's PSI: the frozen arm on block 4 against the frozen arm on block 3 (the first block).
+    drift = read_drift(tmp_path)
+    frozen = {b: drift.loc[drift["block"] == b, "frozen"] for b in [3, 4]}
+    assert tables["score_psi"].to_dict() == {4: psi(frozen[3], frozen[4], 10, 0.0001)}
+
+
+def test_rq4_and_psi_sections_and_figure_are_written(tmp_path):
+    cfg = make_cfg(tmp_path)
+    write_results(cfg, "validation")
+    text = (tmp_path / "reports" / "m3_validation.md").read_text(encoding="utf-8")
+    assert "## RQ4: how fast does a frozen model decay, and how much does retraining recover? (D20)" in text
+    assert "**Rehearsal on validation data, not the answer to RQ4.** Frozen: LightGBM fitted once on days 0-45" in text
+    # Windows end gap + 1 days before each block's first day in the file, as time_split does: block 4's rows
+    # start on day 90 here. The final test's frozen window comes from config: (4 - 1) x 25 - 4 - 1 = day 70.
+    assert "(days 0-85 for block 4)" in text and "final test (blocks 4-6, frozen on days 0-70)" in text
+    assert "Days 50-70 of block 3 are Milestone 2 training rows" in text  # M2 training rows end on day 70 here
+    assert "**Decision rule (M3 plan), rehearsed on block 4.** Retrained - frozen precision@5 on block 4" in text
+    assert "## Drift monitor: PSI (D21)" in text and "The 5 features with the largest PSI in block 4:" in text
+    assert "| f11 | 0.5500 | 1.1000 |" in text  # the largest in block 4 comes first
+    assert "![Frozen and retrained LightGBM by month](figures/m3_val_drift.png)" in text
+    assert (tmp_path / "reports" / "figures" / "m3_val_drift.png").stat().st_size > 0
+    # RQ4 and the PSI section come after RQ3, which stays as it was.
+    assert text.index("## RQ3") < text.index("## RQ4") < text.index("## Drift monitor")
+
+
+def test_rq4_answer_worked_by_hand():
+    # hand_table gives every row the same interval for the difference.
+    above = rq4_answer(hand_table(0.1, 0.5), k=1, window="block 4")
+    assert ("Retrained - frozen precision@1 on block 4 = +0.300 [+0.100 to +0.500]: the interval is above 0, "
+            "so retraining recovers performance. PR-AUC, the second measure: +0.1000 [+0.1000 to +0.5000], "
+            "which is above 0.") == above
+    assert "recovers no measurable performance" in rq4_answer(hand_table(-0.1, 0.5), k=1, window="block 4")
+    assert "makes the model measurably worse" in rq4_answer(hand_table(-0.5, -0.1), k=1, window="block 4")
