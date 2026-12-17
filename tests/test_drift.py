@@ -3,7 +3,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.models.drift import drift_scores, fit_window, window_rows
+from src.data.split import SECONDS_PER_DAY, add_blocks
+from src.evaluation.psi import psi
+from src.features.build_features import build_features
+from src.features.preprocess import transform
+from src.models.drift import drift_scores, feature_psi, fit_window, run_drift, window_rows
+from src.models.train import EVAL_COLUMNS, train_and_evaluate
 from src.utils.config import load_config
 
 REAL = load_config()
@@ -17,7 +22,9 @@ CFG = {
     # threads costs more than the work (about 10 times slower); the trees are the same either way.
     "lgbm": {**REAL["lgbm"], "holdout_days": 3, "n_jobs": 1},
     "drift": REAL["drift"],
+    "psi": REAL["psi"],
 }
+BINS, FLOOR = REAL["psi"]["bins"], REAL["psi"]["floor"]
 LATE_START = 40  # `late` is missing before this day: inside block 6's window, after the frozen one
 
 
@@ -134,3 +141,95 @@ def test_each_window_refits_the_preprocessing_state():
     # The frequency tables are refitted too: each holds the shares of its own window.
     expected = df.loc[last_window, "color"].astype("object").fillna("<missing>").value_counts(normalize=True)
     assert last_state["freq"]["color"] == pytest.approx(expected.to_dict())
+
+
+def blocked_cfg(tmp_path) -> dict:
+    """The synthetic table's first five blocks saved as stage 1's blocked parquet, and a config
+    pointing at temporary folders.
+
+    Raw columns only: stage 2 and the drift run add day, block, uid and card history
+    themselves. 40 cards (card1, addr1, and D1 = days since the card's first use).
+    Block 4 is the tune block, as in M2, and block 5 stands in for the locked test blocks.
+    """
+    table = make_table()
+    table = table[table["block"] <= 5]
+    rng = np.random.default_rng(1)
+    offset = rng.integers(0, SECONDS_PER_DAY, size=len(table))
+    offset[0] = 0  # the first transaction starts day 0, so the days come out as in the table
+    card = rng.integers(0, 40, size=len(table))
+    raw = table.drop(columns=["day", "block", "uid"]).assign(
+        TransactionDT=86_400 + table["day"].to_numpy() * SECONDS_PER_DAY + offset,
+        card1=1000 + card,
+        addr1=(100 + card % 3).astype("float32"),
+        D1=table["day"].to_numpy().astype("float32"),
+    )
+    interim = tmp_path / "interim"
+    interim.mkdir()
+    add_blocks(raw, block_days=BLOCK_DAYS).to_parquet(interim / "blocked.parquet", index=False)
+    return {
+        "seed": 42,
+        "paths": {"interim_dir": interim, "processed_dir": tmp_path / "processed",
+                  "reports_dir": tmp_path / "reports"},
+        "files": {"blocked": "blocked.parquet", "train_features": "train.parquet", "tune_features": "tune.parquet",
+                  "preprocess_state": "state.json", "results": "results_{model}.csv",
+                  "scores": "scores_{model}.parquet", "drift_scores": REAL["files"]["drift_scores"],
+                  "drift_psi": REAL["files"]["drift_psi"]},
+        "split": {"block_days": BLOCK_DAYS, "gap_days": GAP, "train_blocks": [1, 2, 3], "tune_blocks": [4],
+                  "test_blocks": [5]},
+        "final_test": {"unlocked": False},
+        "preprocess": REAL["preprocess"],
+        "lgbm": CFG["lgbm"],
+        "drift": {"model": "lgbm", "eval_blocks": [4, 5], "rehearsal_blocks": [3, 4]},
+        "psi": CFG["psi"],
+        "evaluation": {"budgets": [2, 5], "review_cost": 5},
+    }
+
+
+def test_rehearsal_reproduces_stage_2_and_stage_3(tmp_path):
+    # Block 4's retrained window (days 0-27) is stage 2's training rows, so its scores must be
+    # exactly stage 3's: same rows, same features, same LightGBM.
+    cfg = blocked_cfg(tmp_path)
+    build_features(cfg)
+    train_and_evaluate(cfg, "lgbm")
+    scores_path, psi_path = run_drift(cfg, "rehearsal")
+    assert scores_path.name == "drift_scores_rehearsal.parquet" and psi_path.name == "drift_psi_rehearsal.csv"
+    drift = pd.read_parquet(scores_path)
+    stage3 = pd.read_parquet(tmp_path / "processed" / "scores_lgbm.parquet")
+    assert drift["block"].unique().tolist() == [3, 4]
+    block4 = drift[drift["block"] == 4].reset_index(drop=True)
+    # Stage 2 trims unused card IDs from the uid categories, so compare the values, not the category lists.
+    pd.testing.assert_frame_equal(block4[EVAL_COLUMNS], stage3[EVAL_COLUMNS], check_categorical=False)
+    assert np.array_equal(block4["retrained"], stage3["score"])
+    assert not np.array_equal(block4["frozen"], stage3["score"])  # the frozen model (days 0-17) is another model
+    saved_psi = pd.read_csv(psi_path, index_col="feature")
+    assert saved_psi.columns.tolist() == ["3", "4"] and saved_psi.notna().all().all()
+
+
+def test_feature_psi_compares_the_frozen_window_with_each_block():
+    df = make_table()
+    table = feature_psi(df, EVAL_BLOCKS, CFG)
+    window, _ = window_rows(df, EVAL_BLOCKS[0], GAP)
+    frozen_state, _, frozen_columns = fit_window(df[window], CFG)
+    assert table.index.tolist() == frozen_columns  # exactly the frozen model's features
+    assert table.columns.tolist() == EVAL_BLOCKS
+    last = df["block"] == EVAL_BLOCKS[-1]
+    assert table.loc["x", EVAL_BLOCKS[-1]] == psi(df.loc[window, "x"], df.loc[last, "x"], BINS, FLOOR)
+    # A text column is compared as the frozen model sees it: both sides encoded with the frozen window's shares.
+    encoded = transform(df, frozen_state)["color_freq"]
+    assert table.loc["color_freq", EVAL_BLOCKS[-1]] == psi(encoded[window], encoded[last], BINS, FLOOR)
+    # The gap rows are in neither side, and labels are not read: changing both changes nothing.
+    gap = (df["day"] >= first_day(EVAL_BLOCKS[0]) - GAP) & (df["day"] < first_day(EVAL_BLOCKS[0]))
+    changed = df.assign(x=df["x"].where(~gap, np.float32(99)), isFraud=1 - df["isFraud"])
+    pd.testing.assert_frame_equal(feature_psi(changed, EVAL_BLOCKS, CFG), table)
+    # Each block is compared on its own: shifting block 6 moves only block 6's column.
+    shifted = feature_psi(df.assign(x=df["x"].where(~last, df["x"] + 3)), EVAL_BLOCKS, CFG)
+    pd.testing.assert_frame_equal(shifted[EVAL_BLOCKS[:-1]], table[EVAL_BLOCKS[:-1]])
+    assert shifted.loc["x", EVAL_BLOCKS[-1]] > REAL["psi"]["large_shift"] > table.loc["x", EVAL_BLOCKS[-1]]
+
+
+def test_the_final_run_is_refused_while_locked(tmp_path):
+    cfg = blocked_cfg(tmp_path)
+    cfg["files"]["blocked"] = "no_such_file.parquet"  # past the lock, reading would fail with another error
+    with pytest.raises(ValueError, match="locked"):
+        run_drift(cfg, "test")
+    assert not (tmp_path / "processed").exists()  # nothing was written

@@ -29,6 +29,9 @@ files:
   validation_report: m3_validation.md  # to reports_dir: M3 validation results on block 4 with intervals; generated
   # Written by src/models/calibrate.py (step 13.1):
   calibrator: calibrator.json       # to processed_dir: Platt slope and intercept, reused by Policies B and C and the dashboard
+  # Written by src/models/drift.py (step 14.3); {run} is rehearsal (blocks 3-4) or test (blocks 4-6):
+  drift_scores: drift_scores_{run}.parquet  # to processed_dir: frozen and retrained scores of every evaluation row
+  drift_psi: drift_psi_{run}.csv            # to processed_dir: PSI of every feature, frozen training window vs each block
 
 # Time split (src/data/split.py). Blocks are numbered from 1.
 split:
@@ -98,6 +101,7 @@ psi:
 drift:
   model: lgbm                   # the stage 3 model refitted in every window; RQ4 uses the M2 LightGBM (D15)
   eval_blocks: [4, 5, 6]        # frozen: fitted once before the first (days 0-82); retrained: refitted before each later one
+  rehearsal_blocks: [3, 4]      # step 14.3, validation data only: frozen on days 0-52; block 4's retrained model is the M2 LightGBM (days 0-82)
 
 # Milestone 3 results with intervals (src/evaluation/results.py, step 11.3).
 results:
