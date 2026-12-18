@@ -7,7 +7,8 @@ from src.data.split import SECONDS_PER_DAY, add_blocks
 from src.evaluation.psi import psi
 from src.features.build_features import build_features
 from src.features.preprocess import transform
-from src.models.drift import drift_scores, feature_psi, fit_window, run_drift, window_rows
+from src.models.drift import (drift_scores, feature_psi, fit_stable_window, fit_window, run_drift, stable_scores,
+                              window_rows)
 from src.models.train import EVAL_COLUMNS, train_and_evaluate
 from src.utils.config import load_config
 
@@ -143,6 +144,54 @@ def test_each_window_refits_the_preprocessing_state():
     assert last_state["freq"]["color"] == pytest.approx(expected.to_dict())
 
 
+def shifted_table() -> pd.DataFrame:
+    """make_table plus `shifty`, whose level jumps by 3 after block 1: a move inside the frozen window."""
+    df = make_table()
+    rng = np.random.default_rng(2)
+    level = np.where(df["block"] == 1, 0.0, 3.0)
+    return df.assign(shifty=(rng.normal(size=len(df)) + level).astype("float32"))
+
+
+def test_the_screen_drops_a_feature_that_moved_inside_the_frozen_window():
+    df = shifted_table()
+    window, _ = window_rows(df, EVAL_BLOCKS[0], GAP)  # days 0-27: blocks 1 and 2, and days 20-27 of block 3
+    (state, _, columns), screen = fit_stable_window(df[window], CFG)
+    frozen_state, _, frozen_columns = fit_window(df[window], CFG)
+    assert state == frozen_state  # the same state: only the model's feature list is cut
+    assert screen.index.tolist() == frozen_state["features"]  # every feature is screened
+    assert screen.index[screen["dropped"]].tolist() == ["shifty"]
+    assert columns == [c for c in frozen_columns if c != "shifty"]
+    # Early = the window's first block, late = its last block, both encoded with the window's state.
+    encoded = transform(df[window], state)
+    early, late = encoded["block"] == 1, encoded["block"] == 3
+    assert screen.loc["x", "psi"] == psi(encoded.loc[early, "x"], encoded.loc[late, "x"], BINS, FLOOR)
+    assert screen.loc["color_freq", "psi"] == psi(encoded.loc[early, "color_freq"], encoded.loc[late, "color_freq"],
+                                                  BINS, FLOOR)
+
+
+def test_with_nothing_dropped_the_stable_arm_is_the_frozen_model(base):
+    cfg = {**CFG, "psi": {**CFG["psi"], "large_shift": np.inf}}
+    scores, screen = stable_scores(make_table(), EVAL_BLOCKS, cfg)
+    assert not screen["dropped"].any()
+    assert np.array_equal(scores, base["frozen"])  # same window, same model, same rows in the same order
+
+
+def test_rows_after_the_frozen_window_do_not_change_the_stable_arm():
+    df = shifted_table()
+    scores, screen = stable_scores(df, EVAL_BLOCKS, CFG)
+    after = df["day"] >= first_day(EVAL_BLOCKS[0]) - GAP  # the gap and every evaluation block
+    gap = after & (df["day"] < first_day(EVAL_BLOCKS[0]))
+    last = df["block"] == EVAL_BLOCKS[-1]
+    changed = df.assign(isFraud=df["isFraud"].where(~after, 1 - df["isFraud"]),
+                        shifty=df["shifty"].where(~gap, np.float32(99)),
+                        x=df["x"].where(~last, df["x"] + 3))
+    changed_scores, changed_screen = stable_scores(changed, EVAL_BLOCKS, CFG)
+    pd.testing.assert_frame_equal(changed_screen, screen)  # later labels and features decide nothing
+    in_last = df.loc[df["block"].isin(EVAL_BLOCKS), "block"].to_numpy() == EVAL_BLOCKS[-1]
+    assert np.array_equal(changed_scores[~in_last], scores[~in_last])
+    assert not np.array_equal(changed_scores[in_last], scores[in_last])  # the change did reach block 6's scores
+
+
 def blocked_cfg(tmp_path) -> dict:
     """The synthetic table's first five blocks saved as stage 1's blocked parquet, and a config
     pointing at temporary folders.
@@ -173,7 +222,7 @@ def blocked_cfg(tmp_path) -> dict:
         "files": {"blocked": "blocked.parquet", "train_features": "train.parquet", "tune_features": "tune.parquet",
                   "preprocess_state": "state.json", "results": "results_{model}.csv",
                   "scores": "scores_{model}.parquet", "drift_scores": REAL["files"]["drift_scores"],
-                  "drift_psi": REAL["files"]["drift_psi"]},
+                  "drift_psi": REAL["files"]["drift_psi"], "drift_screen": REAL["files"]["drift_screen"]},
         "split": {"block_days": BLOCK_DAYS, "gap_days": GAP, "train_blocks": [1, 2, 3], "tune_blocks": [4],
                   "test_blocks": [5]},
         "final_test": {"unlocked": False},
@@ -185,15 +234,24 @@ def blocked_cfg(tmp_path) -> dict:
     }
 
 
+def saved_features(psi_path) -> list[str]:
+    """The frozen model's features, as listed in a saved feature PSI file."""
+    return pd.read_csv(psi_path, index_col="feature").index.tolist()
+
+
 def test_rehearsal_reproduces_stage_2_and_stage_3(tmp_path):
     # Block 4's retrained window (days 0-27) is stage 2's training rows, so its scores must be
     # exactly stage 3's: same rows, same features, same LightGBM.
     cfg = blocked_cfg(tmp_path)
     build_features(cfg)
     train_and_evaluate(cfg, "lgbm")
-    scores_path, psi_path = run_drift(cfg, "rehearsal")
+    scores_path, psi_path, screen_path = run_drift(cfg, "rehearsal")
     assert scores_path.name == "drift_scores_rehearsal.parquet" and psi_path.name == "drift_psi_rehearsal.csv"
+    assert screen_path.name == "drift_screen_rehearsal.csv"
     drift = pd.read_parquet(scores_path)
+    assert drift.columns.tolist() == EVAL_COLUMNS + ["block", "frozen", "retrained", "stable"]
+    screen = pd.read_csv(screen_path, index_col="feature")
+    assert screen.columns.tolist() == ["psi", "dropped"] and screen.index.tolist() == saved_features(psi_path)
     stage3 = pd.read_parquet(tmp_path / "processed" / "scores_lgbm.parquet")
     assert drift["block"].unique().tolist() == [3, 4]
     block4 = drift[drift["block"] == 4].reset_index(drop=True)

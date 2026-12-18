@@ -20,7 +20,9 @@ Policies A, B and C on the LightGBM scores over the cost grid (D15, D16).
 RQ4 (step 14.3) reads the drift rehearsal (python -m src.models.drift
 --rehearsal): the frozen and retrained scores on blocks 3-4 and the PSI of
 every feature (D20, D21). Block 4's retrained model is the M2 LightGBM, so its
-scores must equal stage 3's before anything is computed.
+scores must equal stage 3's before anything is computed. Step 14.4 adds the
+stable arm: the frozen model refitted without the features its stability
+screen dropped, compared with the frozen model on each block.
 """
 from __future__ import annotations
 
@@ -80,6 +82,11 @@ POLICY_COLORS = {POLICY_A: "#2a78d6", POLICY_B: "#eb6834", POLICY_C: "#00b894"}
 FROZEN, RETRAINED = "frozen", "retrained"
 NAMES |= {FROZEN: "Frozen LightGBM", RETRAINED: "Retrained LightGBM"}
 ARM_COLORS = {FROZEN: "#2a78d6", RETRAINED: "#eb6834"}
+# The third arm (D21, step 14.4): the frozen model without the features its stability screen dropped.
+# It is reported in its own section, against the frozen model, so the by-month table and figure keep two arms.
+STABLE = "stable"
+NAMES |= {STABLE: "Stable LightGBM"}
+STABLE_METRICS = ["pr_auc", "roc_auc", "precision_at_k"]
 DRIFT_RUNS = {"validation": "rehearsal"}  # the drift run behind each split; "test" (blocks 4-6) comes at step 15.1
 
 
@@ -608,8 +615,8 @@ def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str) -
     return "\n".join(lines)
 
 
-def load_drift(cfg: dict, split: str, stage3: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """The drift run's scores and feature PSI (step 14.3a), read, not refitted.
+def load_drift(cfg: dict, split: str, stage3: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """The drift run's scores, feature PSI and stability screen (steps 14.3a, 14.4), read, not refitted.
 
     On the tune block (block 4) the retrained arm was fitted on exactly the M2
     training rows, so its scores must equal stage 3's LightGBM scores, value
@@ -622,12 +629,14 @@ def load_drift(cfg: dict, split: str, stage3: pd.DataFrame) -> tuple[pd.DataFram
     feature_psi = pd.read_csv(processed / files["drift_psi"].format(run=run), index_col="feature",
                               float_precision="round_trip")
     feature_psi.columns = feature_psi.columns.astype(int)  # block numbers
+    screen = pd.read_csv(processed / files["drift_screen"].format(run=run), index_col="feature",
+                         float_precision="round_trip")
     tune = drift[drift[BLOCK].isin(cfg["split"]["tune_blocks"])].reset_index(drop=True)
     rows = [KEY, DAY, LABEL, AMOUNT]
     if not (tune[rows].equals(stage3[rows]) and np.array_equal(tune[RETRAINED], stage3[SCORE])):
         raise ValueError(f"The {run} drift scores do not reproduce stage 3's {cfg['drift']['model']} scores on "
                          f"the tune block; rerun python -m src.models.drift --{run}")
-    return drift, feature_psi
+    return drift, feature_psi, screen
 
 
 def arm_values(rows: pd.DataFrame, arms: list[str], cfg: dict) -> tuple[dict, dict]:
@@ -644,13 +653,14 @@ def arm_values(rows: pd.DataFrame, arms: list[str], cfg: dict) -> tuple[dict, di
     return values, resampled
 
 
-def month_table(drift: pd.DataFrame, by_block: dict, cfg: dict) -> pd.DataFrame:
+def month_table(drift: pd.DataFrame, by_block: dict, cfg: dict, arms: list[str]) -> pd.DataFrame:
     """One row per block and arm: the block's fraud rate, and PR-AUC, ROC-AUC and precision at the
     decision k, each with its interval from that block's own days.
 
     Precision@k is also given as a share of the block's perfect-ranking
     ceiling (D20): a month with fewer frauds caps precision@k lower for any
     model, so the share separates decay from a month simply having fewer frauds.
+    arms are listed in this order, on the blocks that have them.
     """
     level, k = cfg["stats"]["level"], cfg["results"]["decision_k"]
     rows = []
@@ -658,7 +668,7 @@ def month_table(drift: pd.DataFrame, by_block: dict, cfg: dict) -> pd.DataFrame:
         block_rows = drift[drift[BLOCK] == block]
         ceiling = budget_results(compare.perfect_scores(block_rows), [k],
                                  cfg["evaluation"]["review_cost"])["precision_at_k"].item()
-        for arm in values:
+        for arm in [arm for arm in arms if arm in values]:
             row = {"block": block, "arm": arm, "first_day": block_rows[DAY].min(), "last_day": block_rows[DAY].max(),
                    "fraud_rate": block_rows[LABEL].mean(), "ceiling": ceiling}
             for metric, key in [("pr_auc", ("pr_auc", None)), ("roc_auc", ("roc_auc", None)),
@@ -682,18 +692,38 @@ def psi_bands(feature_psi: pd.DataFrame, cfg: dict) -> pd.DataFrame:
                          for block, col in feature_psi.items()])
 
 
-def rq4_results(drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict) -> dict:
-    """Everything the RQ4 and PSI sections need, from the drift scores and the feature PSI.
+def stable_table(drift: pd.DataFrame, by_block: dict, cfg: dict) -> pd.DataFrame:
+    """Stable - frozen on each block's rows, paired on that block's drawn days (D18).
 
-    The first block has only the frozen arm: there the retrained model IS the
+    Block by block, not pooled: both models are fitted once on the same
+    window, so the question is whether the gap between them changes as the
+    months pass. Wilcoxon p on the precision@k row, as in the other tables.
+    """
+    level, k, review = cfg["stats"]["level"], cfg["results"]["decision_k"], cfg["evaluation"]["review_cost"]
+    tables = []
+    for block, (values, resampled) in by_block.items():
+        rows = drift[drift[BLOCK] == block]
+        table = paired_table(values, resampled, level, [k], FROZEN, STABLE, STABLE_METRICS)
+        table["wilcoxon_p"] = wilcoxon_column(table, rows.assign(**{SCORE: rows[FROZEN]}),
+                                              rows.assign(**{SCORE: rows[STABLE]}), review)
+        tables.append(table.assign(block=block))
+    return pd.concat(tables, ignore_index=True)
+
+
+def rq4_results(drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict) -> dict:
+    """Everything the RQ4, PSI and stability screen sections need, from the drift scores and the feature PSI.
+
+    The first block has no retrained arm: there the retrained model IS the
     frozen one (D20). Recovery is retrained - frozen on the rows of every later
     block together (block 4 in the rehearsal, blocks 5-6 in the final test, as
-    the decision rule asks), paired on the same drawn days.
+    the decision rule asks), paired on the same drawn days. The stable arm is
+    resampled with the same drawn days as the other two, which leaves their
+    values as they were.
     """
     blocks = sorted(drift[BLOCK].unique())
     later = blocks[1:]
-    by_block = {block: arm_values(drift[drift[BLOCK] == block], [FROZEN] if block == blocks[0] else [FROZEN, RETRAINED],
-                                  cfg)
+    by_block = {block: arm_values(drift[drift[BLOCK] == block],
+                                  [FROZEN, STABLE] if block == blocks[0] else [FROZEN, RETRAINED, STABLE], cfg)
                 for block in blocks}
     later_rows = drift[drift[BLOCK].isin(later)]
     # With one later block its rows and drawn days are those of by_block, so its values are reused.
@@ -707,8 +737,9 @@ def rq4_results(drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict) -> di
     first_scores = drift.loc[drift[BLOCK] == blocks[0], FROZEN]
     score_psi = pd.Series({block: psi(first_scores, drift.loc[drift[BLOCK] == block, FROZEN],
                                       cfg["psi"]["bins"], cfg["psi"]["floor"]) for block in later}, name="psi")
-    return {"rq4": recovery, "rq4_months": month_table(drift, by_block, cfg),
-            "psi_bands": psi_bands(feature_psi, cfg), "score_psi": score_psi}
+    return {"rq4": recovery, "rq4_months": month_table(drift, by_block, cfg, [FROZEN, RETRAINED]),
+            "psi_bands": psi_bands(feature_psi, cfg), "score_psi": score_psi,
+            "rq4_stable": stable_table(drift, by_block, cfg)}
 
 
 def blocks_text(blocks: list[int]) -> str:
@@ -880,6 +911,51 @@ def rq4_markdown(rq4: dict, drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg:
     return "\n".join(lines)
 
 
+def format_stable(table: pd.DataFrame) -> pd.DataFrame:
+    """The stable - frozen table as text, each row's block first."""
+    text = format_paired(table, STABLE_METRICS, FROZEN, STABLE)
+    text.insert(0, "Block", table["block"].astype(str).to_numpy())
+    return text
+
+
+def stable_markdown(table: pd.DataFrame, screen: pd.DataFrame, drift: pd.DataFrame, cfg: dict) -> str:
+    """The text of the stability screen section (D21, step 14.4), appended after the PSI section."""
+    split_cfg, psi_cfg = cfg["split"], cfg["psi"]
+    blocks = sorted(drift[BLOCK].unique())
+    frozen_last = drift.loc[drift[BLOCK] == blocks[0], DAY].min() - split_cfg["gap_days"] - 1
+    late_first = (blocks[0] - 2) * split_cfg["block_days"]  # the frozen window ends in the block before the first
+    dropped = screen[screen["dropped"]]
+    moderate = screen["psi"].between(psi_cfg["small_shift"], psi_cfg["large_shift"]).sum()
+    lines = [
+        "",
+        "## Stability screen: the frozen model without its unstable features (D21)",
+        "",
+        f"**Rehearsal on validation data.** Each of the frozen model's {len(screen)} features is screened inside "
+        f"its own training window: PSI between the window's first block (days 0-{split_cfg['block_days'] - 1}) "
+        f"and its last (days {late_first}-{frozen_last}), both encoded as the frozen model sees them. Features "
+        f"above {psi_cfg['large_shift']:g} are dropped, and LightGBM is refitted on the same rows with the same "
+        "settings (D11, D2) without them. Like the frozen model, it is fitted once and used unchanged on "
+        f"{blocks_text(blocks)}. Only the window's own rows decide what is dropped, and no label is read.",
+        "",
+        f"The screen dropped {len(dropped)} of {len(screen)} features ({len(dropped) / len(screen):.0%}); "
+        f"{moderate} more are between {psi_cfg['small_shift']:g} and {psi_cfg['large_shift']:g}.",
+        "",
+        compare.markdown_table(format_stable(table)),
+        "",
+        "Difference = stable - frozen on the same block's transactions and drawn days (D18). The M3 plan sets no "
+        "decision rule for this arm: if dropping the features that already moved inside the window helps a model "
+        f"age, the difference grows from block {blocks[0]} to block {blocks[-1]}.",
+        "",
+        f"<details><summary>The {len(dropped)} dropped features, with their PSI</summary>",
+        "",
+        ", ".join(f"{feature} ({value:.3f})" for feature, value in dropped["psi"].items()),
+        "",
+        "</details>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers: dict[str, str],
                     scored: pd.DataFrame, window: str, split: str, cfg: dict) -> str:
     """The text of the results file. tables and answers are keyed as PAIRS."""
@@ -963,7 +1039,7 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
     results, scores = compare.load_inputs(cfg, SCORED_MODELS)  # same rows in every file; each reproduces its CSV
     check_cards(scores)
     # Checked now, so a stale drift file stops the script before the long bootstrap.
-    drift, feature_psi = load_drift(cfg, split, scores[cfg["drift"]["model"]])
+    drift, feature_psi, screen = load_drift(cfg, split, scores[cfg["drift"]["model"]])
     evaluation, stats = cfg["evaluation"], cfg["stats"]
     budgets, review_cost = evaluation["budgets"], evaluation["review_cost"]
     scores[RANDOM] = random_scores(scores[BASELINE], cfg["seed"])
@@ -999,7 +1075,7 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
     link = Path(os.path.relpath(figure, reports_dir)).as_posix()  # relative, so it works on GitHub and in a clone
     text += rq3_markdown(rq3, scores[cfg["calibration"]["model"]], cfg, link)
 
-    # RQ4 (D20) and the PSI monitor (D21): the drift run's two arms and its feature PSI.
+    # RQ4 (D20), the PSI monitor and the stability screen (D21): the drift run's three arms, feature PSI and screen.
     start = time.perf_counter()
     rq4 = rq4_results(drift, feature_psi, cfg)
     figure = figures_dir / cfg["results"]["figures"][split]["drift"]
@@ -1007,6 +1083,7 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
                f"Frozen vs retrained LightGBM by block ({DRIFT_RUNS[split]} on {split} data)", figure)
     logger.info("RQ4 in %.0f s; saved %s", time.perf_counter() - start, figure)
     text += rq4_markdown(rq4, drift, feature_psi, cfg, Path(os.path.relpath(figure, reports_dir)).as_posix())
+    text += stable_markdown(rq4["rq4_stable"], screen, drift, cfg)
 
     out = reports_dir / cfg["files"][REPORT_FILES[split]]
     out.write_text(text, encoding="utf-8")

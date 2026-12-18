@@ -20,6 +20,11 @@ once on all loaded blocks, which is safe because it is past-only (D7).
 The run also saves the PSI of every feature the frozen model uses, its
 training window vs each evaluation block (D21): a label-free view of how far
 the inputs moved while the frozen model kept scoring.
+
+A third arm, stable (D21's lgbm_stable, step 14.4), is the frozen model
+refitted without the features that were already unstable inside its own
+training window: PSI above large_shift between the window's first block and
+its last. Like frozen, it is fitted once and scores every evaluation block.
 """
 from __future__ import annotations
 
@@ -34,7 +39,7 @@ import pandas as pd
 from src.data.make_dataset import save_parquet
 from src.data.split import check_no_leak, load_blocks, time_split
 from src.evaluation.policy import DAY
-from src.evaluation.psi import psi_table
+from src.evaluation.psi import psi_table, stability_screen
 from src.features.engineer import add_card_history, add_time_amount_features, add_uid
 from src.features.preprocess import fit_preprocessor, transform
 from src.models.train import EVAL_COLUMNS, fit_model, score_rows
@@ -138,13 +143,45 @@ def feature_psi(df: pd.DataFrame, eval_blocks: list[int], cfg: dict) -> pd.DataF
                          for block in eval_blocks})
 
 
-def run_drift(cfg: dict, run: str) -> tuple[Path, Path]:
-    """Load the blocks, score both arms, compute the feature PSI and save both to processed_dir.
+def fit_stable_window(train: pd.DataFrame, cfg: dict) -> tuple[tuple[dict, object, list[str]], pd.DataFrame]:
+    """The stable arm (D21): fit_window without the features that were unstable inside the window itself.
+
+    The screen compares the window's first block with its last block (days
+    0-29 vs 30-52 in the rehearsal, 0-29 vs 60-82 for the final test's frozen
+    window), both encoded with the window's own state, and drops every feature
+    with PSI above large_shift. Only the window's rows decide, and no label.
+    The model is then fitted exactly as fit_window does, on the same rows, with
+    the features left. Returns the fitted window and the screen table.
+    """
+    state = fit_preprocessor(train, cfg["preprocess"]["max_missing"])
+    encoded = transform(train, state)
+    psi_cfg = cfg["psi"]
+    screen = stability_screen(encoded[encoded[BLOCK] == encoded[BLOCK].min()],
+                              encoded[encoded[BLOCK] == encoded[BLOCK].max()],
+                              state["features"], psi_cfg["bins"], psi_cfg["floor"], psi_cfg["large_shift"])
+    kept = {**state, "features": screen.index[~screen["dropped"]].tolist()}
+    model, columns = fit_model(cfg["drift"]["model"], encoded, kept, cfg)
+    return (state, model, columns), screen
+
+
+def stable_scores(df: pd.DataFrame, eval_blocks: list[int], cfg: dict) -> tuple[np.ndarray, pd.DataFrame]:
+    """The stable arm's scores for every evaluation row, block by block in drift_scores' row order,
+    and its screen table."""
+    window, _ = window_rows(df, eval_blocks[0], cfg["split"]["gap_days"])
+    fitted, screen = fit_stable_window(df[window], cfg)
+    dropped = screen.index[screen["dropped"]].tolist()
+    logger.info("stable: the screen dropped %d of %d features: %s", len(dropped), len(screen), ", ".join(dropped))
+    scores = np.concatenate([score_window(fitted, df[df[BLOCK] == block], cfg) for block in eval_blocks])
+    return scores, screen
+
+
+def run_drift(cfg: dict, run: str) -> tuple[Path, Path, Path]:
+    """Load the blocks, score the three arms, compute the feature PSI and save everything to processed_dir.
 
     run is "rehearsal" (blocks 3-4, validation data) or "test" (blocks 4-6,
     refused by the loader until the final test is unlocked). Every block from
     1 to the last evaluation block is read, as the expanding windows need.
-    Returns the paths of the scores file and the PSI file.
+    Returns the paths of the scores file, the PSI file and the screen file.
     """
     eval_blocks = cfg["drift"][RUNS[run]]
     blocks = list(range(1, eval_blocks[-1] + 1))
@@ -152,18 +189,20 @@ def run_drift(cfg: dict, run: str) -> tuple[Path, Path]:
     logger.info("%s: read blocks %s with engineered features: %d rows x %d columns",
                 run, blocks, len(df), df.shape[1])
     scores = drift_scores(df, eval_blocks, cfg)
+    stable, screen = stable_scores(df, eval_blocks, cfg)
+    scores = scores.assign(stable=stable)
     start = time.perf_counter()
     psi = feature_psi(df, eval_blocks, cfg)
     logger.info("feature PSI: %d features x %d blocks in %.1f s", len(psi), psi.shape[1], time.perf_counter() - start)
 
     processed, files = cfg["paths"]["processed_dir"], cfg["files"]
     processed.mkdir(parents=True, exist_ok=True)
-    scores_path = processed / files["drift_scores"].format(run=run)
-    psi_path = processed / files["drift_psi"].format(run=run)
-    save_parquet(scores, scores_path)
-    psi.to_csv(psi_path, index_label="feature")
-    logger.info("saved %s", psi_path)
-    return scores_path, psi_path
+    paths = [processed / files[name].format(run=run) for name in ["drift_scores", "drift_psi", "drift_screen"]]
+    save_parquet(scores, paths[0])
+    psi.to_csv(paths[1], index_label="feature")
+    screen.to_csv(paths[2], index_label="feature")
+    logger.info("saved %s and %s", paths[1], paths[2])
+    return tuple(paths)
 
 
 def main() -> None:

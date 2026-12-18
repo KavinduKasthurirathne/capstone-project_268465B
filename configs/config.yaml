@@ -30,8 +30,9 @@ files:
   # Written by src/models/calibrate.py (step 13.1):
   calibrator: calibrator.json       # to processed_dir: Platt slope and intercept, reused by Policies B and C and the dashboard
   # Written by src/models/drift.py (step 14.3); {run} is rehearsal (blocks 3-4) or test (blocks 4-6):
-  drift_scores: drift_scores_{run}.parquet  # to processed_dir: frozen and retrained scores of every evaluation row
+  drift_scores: drift_scores_{run}.parquet  # to processed_dir: frozen, retrained and (step 14.4) stable scores of every evaluation row
   drift_psi: drift_psi_{run}.csv            # to processed_dir: PSI of every feature, frozen training window vs each block
+  drift_screen: drift_screen_{run}.csv      # to processed_dir: the stability screen (step 14.4): PSI inside the frozen window, dropped or not
 
 # Time split (src/data/split.py). Blocks are numbered from 1.
 split:

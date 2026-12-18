@@ -194,3 +194,70 @@ Calibrator (step 13.1, read from calibrator.json): slope 1.0291, intercept -2.31
 | 118 | 161.8 | 145 |
 | 119 | 182.7 | 181 |
 | All | 1,097.7 | 1,089 |
+
+## RQ4: how fast does a frozen model decay, and how much does retraining recover? (D20)
+
+**Rehearsal on validation data, not the answer to RQ4.** Frozen: LightGBM fitted once on days 0-52 and used unchanged on blocks 3-4. Retrained: before each later block, the preprocessing state and the model are refitted from scratch on every day up to the 7-day gap (days 0-82 for block 4). On block 3 the retrained model is the frozen one. Days 60-82 of block 3 are Milestone 2 training rows, but this frozen model never saw them. Block 4's retrained model is the Milestone 2 LightGBM: the script stops unless its scores equal stage 3's exactly. RQ4 is answered on the final test (blocks 4-6, frozen on days 0-82). Both arms use the D11 settings, with D2 early stopping inside their own window. Policy A (each day's top k by score), review cost $5 per alert.
+
+### By month
+
+| Block | Days | Model | Fraud rate | PR-AUC | ROC-AUC | Precision@100 | Ceiling@100 | Share of ceiling |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3 | 60-89 | Frozen LightGBM | 4.04% | 0.5232 [0.4737 to 0.5752] | 0.8904 [0.8792 to 0.9022] | 0.536 [0.479 to 0.601] | 0.965 | 55.6% |
+| 4 | 90-119 | Frozen LightGBM | 3.95% | 0.5067 [0.4649 to 0.5501] | 0.8856 [0.8739 to 0.8969] | 0.557 [0.496 to 0.621] | 0.978 | 56.9% |
+| 4 | 90-119 | Retrained LightGBM | 3.95% | 0.5310 [0.4897 to 0.5724] | 0.8899 [0.8796 to 0.8996] | 0.585 [0.529 to 0.645] | 0.978 | 59.9% |
+
+Each value with its 95% interval from a bootstrap of that block's own days. Ceiling@100: a perfect ranking's precision@100 on that block, below 1 on days with fewer than 100 frauds. Share of ceiling = precision@100 / ceiling, so a month with fewer frauds does not look like decay. Different months hold different transactions, so a change from one month to the next is not a paired difference and gets no interval.
+
+Frozen model, blocks 3-4: precision@100 0.536 -> 0.557 (share of ceiling 55.6% -> 56.9%), PR-AUC 0.5232 -> 0.5067, ROC-AUC 0.8904 -> 0.8856.
+
+### Recovery: retrained - frozen on the same rows (block 4)
+
+| Metric | k | Frozen LightGBM | Retrained LightGBM | Difference | Measurable | Wilcoxon p |
+| --- | --- | --- | --- | --- | --- | --- |
+| ROC-AUC | all | 0.8856 [0.8739 to 0.8969] | 0.8899 [0.8796 to 0.8996] | +0.0043 [-0.0017 to +0.0103] | no |  |
+| PR-AUC | all | 0.5067 [0.4649 to 0.5501] | 0.5310 [0.4897 to 0.5724] | +0.0243 [+0.0102 to +0.0393] | yes |  |
+| Precision@k | 30 | 0.856 [0.802 to 0.907] | 0.870 [0.816 to 0.921] | +0.014 [-0.014 to +0.047] | no | 0.55 |
+| Precision@k | 60 | 0.704 [0.643 to 0.767] | 0.737 [0.677 to 0.795] | +0.033 [+0.013 to +0.052] | yes | 0.0022 |
+| Precision@k | 100 | 0.557 [0.496 to 0.621] | 0.585 [0.529 to 0.645] | +0.029 [+0.012 to +0.045] | yes | 0.0033 |
+| Precision@k | 150 | 0.442 [0.398 to 0.493] | 0.452 [0.409 to 0.502] | +0.010 [-0.001 to +0.021] | no | 0.075 |
+| Recall@k | 30 | 0.206 [0.189 to 0.224] | 0.208 [0.193 to 0.225] | +0.002 [-0.006 to +0.011] | no |  |
+| Recall@k | 60 | 0.328 [0.309 to 0.349] | 0.346 [0.324 to 0.370] | +0.018 [+0.008 to +0.028] | yes |  |
+| Recall@k | 100 | 0.427 [0.399 to 0.456] | 0.453 [0.426 to 0.484] | +0.026 [+0.012 to +0.040] | yes |  |
+| Recall@k | 150 | 0.509 [0.479 to 0.540] | 0.522 [0.494 to 0.552] | +0.014 [+0.001 to +0.026] | yes |  |
+| Savings ($) | 30 | 59,474 [49,293 to 71,653] | 65,722 [53,867 to 79,432] | +6,248 [+461 to +11,790] | yes |  |
+| Savings ($) | 60 | 104,991 [89,711 to 123,395] | 126,961 [109,029 to 149,193] | +21,970 [+14,157 to +30,044] | yes |  |
+| Savings ($) | 100 | 169,923 [142,032 to 203,481] | 193,318 [166,854 to 224,220] | +23,395 [+8,528 to +39,209] | yes |  |
+| Savings ($) | 150 | 240,235 [200,527 to 286,538] | 254,554 [219,931 to 293,592] | +14,319 [-4,031 to +31,341] | no |  |
+
+Difference = retrained - frozen, both scoring the same transactions on the same drawn days (D18), so the month's own difficulty and fraud rate cancel out.
+
+**Decision rule (M3 plan), rehearsed on block 4.** Retrained - frozen precision@100 on block 4 = +0.029 [+0.012 to +0.045]: the interval is above 0, so retraining recovers performance. PR-AUC, the second measure: +0.0243 [+0.0102 to +0.0393], which is above 0.
+
+![Frozen and retrained LightGBM by month](figures/m3_val_drift.png)
+
+## Drift monitor: PSI (D21)
+
+Population Stability Index of each of the frozen model's 427 features, encoded as the frozen model sees them, between its training window (days 0-52) and each block. Labels are not used. Up to 10 bins at the training window's deciles, missing values in a bin of their own; tied deciles merge, so a mostly-zero column (most V and C columns) gets two or three bins and its PSI sees only shifts between zero, non-zero and missing. Below 0.1: small shift; above 0.25: large (rules of thumb; Siddiqi, 2006).
+
+| Block | Below 0.1 | 0.1 to 0.25 | Above 0.25 | Median | Largest |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 144 | 271 | 12 | 0.1271 | 0.3515 |
+| 4 | 125 | 190 | 112 | 0.1337 | 0.7526 |
+
+The 10 features with the largest PSI in block 4:
+
+| Feature | Block 3 | Block 4 |
+| --- | --- | --- |
+| M8_freq | 0.1862 | 0.7526 |
+| M9_freq | 0.1862 | 0.7526 |
+| M7_freq | 0.1862 | 0.7525 |
+| id_31_freq | 0.2467 | 0.6667 |
+| D11 | 0.0958 | 0.5579 |
+| V4 | 0.0924 | 0.5531 |
+| V5 | 0.0920 | 0.5522 |
+| V2 | 0.0931 | 0.5501 |
+| V3 | 0.0925 | 0.5500 |
+| V6 | 0.0924 | 0.5492 |
+
+The frozen model's score, against its own scores on block 3 (the first block it scored, as the reference): block 4: 0.0012. The reference is not the training rows, whose scores are in-sample (a deviation from D21, logged in the M3 plan).
