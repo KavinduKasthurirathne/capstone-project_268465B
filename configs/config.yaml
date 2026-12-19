@@ -37,6 +37,9 @@ files:
   # Written by src/models/final_test.py (step 15.1), which reads blocks 5-6 only once they are unlocked (step 15.2):
   test_scores: test_scores.parquet          # to processed_dir: every frozen model's scores and the calibrated p, blocks 4-6
   test_results: test_results_{model}.csv    # to reports_dir: Policy A results on block 4, 5, 6 and 5-6, one row per window and k
+  # Written by src/evaluation/explain.py (step 16.1):
+  shap_families: shap_families.parquet      # to processed_dir: each block-4 row's SHAP value per feature family and its base value, for the dashboard (step 16.3)
+  shap_importance: m3_shap_families.csv     # to reports_dir: family importance on block 4, one row per family
 
 # Time split (src/data/split.py). Blocks are numbered from 1.
 split:
@@ -120,6 +123,27 @@ results:
     test:                             # the final test (step 15.1b): the same two figures on blocks 5-6 and 4-6
       policies: m3_test_policies.png
       drift: m3_test_drift.png
+
+# SHAP by feature family (src/evaluation/explain.py, D22): LightGBM's own TreeSHAP on block 4, in log-odds.
+explain:
+  model: lgbm                   # the frozen stage 3 LightGBM, without the anomaly score (as in D15); refitted, then checked against its score file
+  figure: m3_shap_families.png  # to figures_dir: family importance on block 4
+  # Feature family -> pattern for the WHOLE feature name (re.fullmatch: a match at the start is not enough).
+  # 'D\d+' takes D1-D15 but not DeviceType_freq; 'card[1-6](_freq)?' takes card1-card6 but not card_prev_count.
+  # Every feature must match exactly one family.
+  families:
+    card: 'card[1-6](_freq)?'
+    address and distance: '(addr|dist)[12]'
+    email: '[PR]_emaildomain_freq'
+    product: 'ProductCD_freq'
+    amount: 'log_amount'
+    time: 'hour|weekday'
+    C: 'C\d+'
+    D: 'D\d+'
+    M: 'M\d+_freq'
+    V: 'V\d+'
+    identity: 'id_\d+(_freq)?|Device(Type|Info)_freq'
+    card history: 'card_prev_count|card_prev_mean_amount|card_secs_since_prev'
 
 # Baseline vs LightGBM comparison on block 4 (src/evaluation/compare.py, step 8.1).
 compare:
