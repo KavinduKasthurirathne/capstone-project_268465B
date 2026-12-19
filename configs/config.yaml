@@ -33,6 +33,9 @@ files:
   drift_scores: drift_scores_{run}.parquet  # to processed_dir: frozen, retrained and (step 14.4) stable scores of every evaluation row
   drift_psi: drift_psi_{run}.csv            # to processed_dir: PSI of every feature, frozen training window vs each block
   drift_screen: drift_screen_{run}.csv      # to processed_dir: the stability screen (step 14.4): PSI inside the frozen window, dropped or not
+  # Written by src/models/final_test.py (step 15.1), which reads blocks 5-6 only once they are unlocked (step 15.2):
+  test_scores: test_scores.parquet          # to processed_dir: every frozen model's scores and the calibrated p, blocks 4-6
+  test_results: test_results_{model}.csv    # to reports_dir: Policy A results on block 4, 5, 6 and 5-6, one row per window and k
 
 # Time split (src/data/split.py). Blocks are numbered from 1.
 split:
