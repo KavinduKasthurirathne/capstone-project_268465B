@@ -13,15 +13,24 @@ later: the page uses them only to score the alerts, as the reports do.
 
 Policies B and C rank by p x amount, and p exists only for the calibrated
 LightGBM (D14, D15), so the other models are offered Policy A only.
+
+The day's alert list can be downloaded as a CSV file. An alert can be
+explained by its SHAP value per feature family (D22), read from the file
+python -m src.evaluation.explain saves; step 16.1 explained LightGBM on block
+4 only, so alerts of blocks 5-6 or of other models get a note instead.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
+from matplotlib.figure import Figure
 
 from src.data.load import KEY
+from src.evaluation import compare
+from src.evaluation.explain import BASE
 from src.evaluation.metrics import daily_metrics, summarise_days
 from src.evaluation.policy import (DAY, SCORE, expected_loss, flag_expected_loss, top_k_expected_loss,
                                    top_k_per_day)
@@ -47,12 +56,34 @@ ALERT_COLUMNS = {
     LOSS: st.column_config.NumberColumn("Expected loss", format="$%.2f"),
     "fraud": st.column_config.TextColumn("Fraud"),
 }
+# An alert's family values: to the right of 0 they push the score towards fraud (orange), to the left away (blue).
+TOWARDS, AWAY = "#eb6834", "#2a78d6"
 
 
 @st.cache_data
 def load_scores(path: Path) -> pd.DataFrame:
     """The final test's score file, read once and kept between reruns of the page."""
     return pd.read_parquet(path, columns=[KEY, DAY, LABEL, AMOUNT, BLOCK, *MODELS, P])
+
+
+@st.cache_data
+def load_shap(path: Path) -> pd.DataFrame:
+    """Step 16.1's SHAP value per family of every row it explained, looked up by TransactionID."""
+    return pd.read_parquet(path).set_index(KEY)
+
+
+def plot_alert(values: pd.Series) -> Figure:
+    """One alert's family values as bars, the largest effect on top, signed around 0 (log-odds)."""
+    fig = Figure(figsize=(6.5, 3.8))
+    ax = fig.subplots()
+    ax.barh(values.index, values, height=0.6, color=[TOWARDS if v > 0 else AWAY for v in values])
+    ax.invert_yaxis()  # largest effect at the top
+    ax.axvline(0, color=compare.GREY, linewidth=0.8)
+    ax.set_xlabel("SHAP value (log-odds): right of 0 towards fraud, left of 0 away from it")
+    ax.grid(axis="x", color="#e4e3df", linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right"]].set_visible(False)
+    return fig
 
 
 def policy_alerts(scored: pd.DataFrame, policy: str, k: int, review: float, friction: float) -> pd.Series:
@@ -131,3 +162,23 @@ day = st.selectbox("Day", daily.index.tolist(), key="day")
 day_alerts = alert_list(scored, alerts, day, policy, model == calibrated)
 st.caption(f"{len(day_alerts)} alerts on day {day}, {(day_alerts['fraud'] == 'yes').sum()} of them fraud.")
 st.dataframe(day_alerts, hide_index=True, column_config=ALERT_COLUMNS)
+st.download_button("Download this day's alerts (CSV)", data=day_alerts.to_csv(index=False),
+                   file_name=f"alerts_day{day}_{model}_{policy}.csv", mime="text/csv")
+
+st.subheader("Why was this alert raised?")
+explained_model, families = cfg["explain"]["model"], list(cfg["explain"]["families"])
+shap = load_shap(cfg["paths"]["processed_dir"] / cfg["files"]["shap_families"])
+if model != explained_model or not day_alerts[KEY].isin(shap.index).all():
+    st.caption(f"Family explanations exist for {NAMES[explained_model]} on block {tune[0]} (validation) only "
+               "(step 16.1).")
+elif len(day_alerts):
+    alert = st.selectbox("Alert (TransactionID, in queue order)", day_alerts[KEY].tolist(), key="alert")
+    values = shap.loc[alert, families].sort_values(key=abs, ascending=False, kind="stable")
+    base, raw = shap.loc[alert, BASE], shap.loc[alert, BASE] + values.sum()
+    chart, table = st.columns([3, 2])  # the chart next to its values, so it is not stretched to the page width
+    chart.pyplot(plot_alert(values))
+    table.dataframe(pd.DataFrame({"family": values.index, "shap_value": values.to_numpy()}), hide_index=True,
+                    column_config={"family": "Family", "shap_value": st.column_config.NumberColumn(
+                        "SHAP value (log-odds)", format="%+.3f")})
+    st.caption(f"Base value {base:+.3f} + family values {values.sum():+.3f} = {raw:+.3f} in log-odds, "
+               f"a score of {1 / (1 + np.exp(-raw)):.4f}, as in the alert list.")

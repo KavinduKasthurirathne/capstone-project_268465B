@@ -1,15 +1,16 @@
-"""Tests for app/dashboard.py with Streamlit's AppTest, on a tiny synthetic final-test score file. Run with: pytest -q
+"""Tests for app/dashboard.py with Streamlit's AppTest, on tiny synthetic final-test and SHAP files. Run with: pytest -q
 
 AppTest runs the page in this process, so replacing load_config here points the
 page at the synthetic files, without giving the page a config option of its own.
 """
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.special import expit
+from scipy.special import expit, logit
 from streamlit.testing.v1 import AppTest
 
 from src.evaluation.metrics import daily_metrics, summarise_days
@@ -22,6 +23,8 @@ TUNE, TEST = "Block 4 (validation)", "Blocks 5-6 (final test)"
 WINDOWS = {TUNE: "validation (block 4)", TEST: "test (blocks 5-6)"}  # the same rows in results_tables
 BLOCKS = {TUNE: [4], TEST: [5, 6]}
 SUMMARY = ["precision_at_k", "recall_at_k", "alerts", "frauds", "caught", "savings"]
+FAMILIES = {"card": r"card\d", "V": r"V\d+", "time": r"hour|weekday"}  # test families; the real ones are in config
+NOTE = "Family explanations exist for LightGBM on block 4 (validation) only (step 16.1)."
 
 
 def make_cfg(tmp_path) -> dict:
@@ -30,7 +33,9 @@ def make_cfg(tmp_path) -> dict:
     Blocks of 4 days (block 4 = days 12-15, block 5 = 16-19, block 6 = 20-23),
     25 transactions a day, so a budget of 30 is more than a day holds. Fraud
     is more likely when x is high; every model's score follows x with noise,
-    and the baseline's is rounded to one decimal so that ties occur.
+    and the baseline's is rounded to one decimal so that ties occur. Also
+    writes step 16.1's family values for block 4's rows: base value + card + V
+    + time = the LightGBM score in log-odds, as TreeSHAP gives them.
     """
     rng = np.random.default_rng(0)
     block = np.repeat([4, 5, 6], 100)
@@ -51,14 +56,20 @@ def make_cfg(tmp_path) -> dict:
     })
     scores["p"] = expit(2 * x + rng.normal(size=n) - 2)
     scores.to_parquet(tmp_path / "test_scores.parquet", index=False)
+    tune = scores[scores["block"] == 4]
+    shap = pd.DataFrame({"TransactionID": tune["TransactionID"], "day": tune["day"], "base_value": -2.0,
+                         "card": rng.normal(size=len(tune)), "time": rng.normal(size=len(tune)) / 10})
+    shap["V"] = logit(tune["lgbm"]) - shap["base_value"] - shap["card"] - shap["time"]
+    shap.to_parquet(tmp_path / "shap.parquet", index=False)
     return {
         "seed": 42,
         "paths": {"processed_dir": tmp_path},
-        "files": {"test_scores": "test_scores.parquet"},
+        "files": {"test_scores": "test_scores.parquet", "shap_families": "shap.parquet"},
         "split": {"block_days": 4, "gap_days": 1, "tune_blocks": [4], "test_blocks": [5, 6]},
         "calibration": {"model": "lgbm"},
         "evaluation": {"budgets": [3, 30], "review_cost": 5, "friction_cost": 0},
         "results": {"decision_k": 3},
+        "explain": {"model": "lgbm", "families": FAMILIES},
     }
 
 
@@ -76,7 +87,7 @@ def choose(at: AppTest, **choices) -> AppTest:
     element tree, and an element from the old one would act on the old page.
     """
     kinds = {"model": "selectbox", "period": "radio", "policy": "radio", "k": "number_input",
-             "review": "number_input", "friction": "number_input", "day": "selectbox"}
+             "review": "number_input", "friction": "number_input", "day": "selectbox", "alert": "selectbox"}
     for key, value in choices.items():
         getattr(at, kinds[key])(key=key).set_value(value).run()
         assert not at.exception
@@ -205,3 +216,59 @@ def test_the_daily_chart_gives_each_line_its_own_colour(tmp_path, monkeypatch):
     color = spec["layer"][0]["encoding"]["color"]
     assert "domain" not in color["scale"]
     assert color["scale"]["range"] == ["#eb6834", "#2a78d6"]
+
+
+@pytest.mark.parametrize("model, policy", [("lgbm", "policy_a"), ("lgbm", "policy_b"), ("lgbm", "policy_c"),
+                                           ("baseline", "policy_a")])
+def test_the_download_is_the_days_alert_list_as_shown(tmp_path, monkeypatch, model, policy):
+    # Streamlit names a file to download by a hash of its bytes, its type and its name: the same hash, the same file
+    at = choose(open_page(make_cfg(tmp_path), monkeypatch), model=model, policy=policy, day=18)
+    data = at.dataframe[1].value.to_csv(index=False).encode()
+    name = f"alerts_day18_{model}_{policy}.csv"
+    digest = hashlib.sha224(data + b"text/csv" + name.encode()).hexdigest()
+    assert at.get("download_button")[0].proto.url.endswith(f"/{digest}.csv")
+
+
+def test_a_block4_lightgbm_alert_is_explained_by_its_family_values(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    at = choose(open_page(cfg, monkeypatch), period=TUNE, k=30, day=13)  # k = 30: all 25 rows of the day
+    queue = at.dataframe[1].value["TransactionID"].to_list()
+    assert at.selectbox(key="alert").options == [str(alert) for alert in queue]  # that day's alerts, in queue order
+    assert at.selectbox(key="alert").value == queue[0]
+    shap = pd.read_parquet(tmp_path / "shap.parquet").set_index("TransactionID")
+    scores = period_rows(cfg, TUNE, "lgbm").set_index("TransactionID")["score"]
+
+    def largest_effect_first(alert):
+        row = shap.loc[alert, list(FAMILIES)]
+        return row.reindex(row.abs().sort_values(ascending=False).index)
+
+    # Also an alert where a family pulls the score down more than another pushes it up, so that sorting by
+    # size of effect and sorting by signed value give different orders
+    mixed = [alert for alert in queue if (largest_effect_first(alert).index
+                                          != shap.loc[alert, list(FAMILIES)].sort_values(ascending=False).index).any()]
+    assert mixed
+    for alert in [queue[0], queue[1], mixed[0]]:  # the default alert, then two others
+        choose(at, alert=alert)
+        shown = at.dataframe[2].value
+        expected = largest_effect_first(alert)
+        assert shown["family"].to_list() == expected.index.to_list()
+        np.testing.assert_array_equal(shown["shap_value"], expected.to_numpy())
+        assert shap.loc[alert, "base_value"] + shown["shap_value"].sum() == pytest.approx(logit(scores[alert]),
+                                                                                        abs=1e-12)
+        assert f"a score of {scores[alert]:.4f}, as in the alert list." in at.main.caption[-1].value
+        assert len(at.get("imgs")) == 1  # the bar chart
+
+
+@pytest.mark.parametrize("model, period", [("lgbm", TEST), ("baseline", TUNE)])
+def test_alerts_without_family_values_get_a_note(tmp_path, monkeypatch, model, period):
+    at = choose(open_page(make_cfg(tmp_path), monkeypatch), model=model, period=period)
+    assert at.main.caption[-1].value == NOTE
+    assert "alert" not in [box.key for box in at.selectbox]
+    assert len(at.dataframe) == 2 and not at.get("imgs")
+
+
+def test_a_day_without_alerts_shows_no_explanation(tmp_path, monkeypatch):
+    at = choose(open_page(make_cfg(tmp_path), monkeypatch), period=TUNE, policy="policy_c", review=1e6)
+    assert at.dataframe[1].value.empty
+    assert "alert" not in [box.key for box in at.selectbox]
+    assert NOTE not in [caption.value for caption in at.main.caption]
