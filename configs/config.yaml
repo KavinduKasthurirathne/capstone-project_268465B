@@ -48,7 +48,7 @@ split:
 
 # Final test lock (D12). Changed only by the author, at step 15.2, after tagging m3-freeze.
 final_test:
-  unlocked: false           # only a YAML true (unquoted) opens blocks 5-6; anything else keeps them locked
+  unlocked: true           # only a YAML true (unquoted) opens blocks 5-6; anything else keeps them locked
 
 # Preprocessing (src/features/preprocess.py), fitted on training rows only.
 preprocess:
