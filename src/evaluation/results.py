@@ -5,14 +5,21 @@ after:    python -m src.models.train --model baseline
           python -m src.models.train --model lgbm
           python -m src.models.train --model lgbm_if
           python -m src.models.train --model iforest
+     or:  python -m src.evaluation.results --split test
+after:    python -m src.models.final_test   (step 15.2, once blocks 5-6 are unlocked)
 
 It reads only what stage 3 saved (the results CSVs and the block-4 score
 files) and refits nothing. The values on the window are the stage 3 ones
 (for the baseline and LightGBM, the Milestone 2 ones); what is new is a 95%
 interval around each value and around each difference between two scorings,
 the RQ1 and RQ2 decision rules from the M3 plan, and the card-level metrics
-(D19). Every number is a *validation* result on block 4. The final test
-(blocks 5-6) is added as --split test at step 15.1.
+(D19). Every number is a *validation* result on block 4.
+
+--split test (step 15.1b) runs the same sections on the final test instead:
+the frozen models' scores on blocks 5-6 together, read from the final test's
+score file (step 15.1a), whose rows must reproduce its results tables, and
+the drift run on blocks 4-6. A table by block (D13) adds block 5, block 6
+and the validation block 4 on their own, as values without intervals.
 
 RQ3 (step 13.4) also reads the saved Platt calibrator (step 13.1) and runs
 Policies A, B and C on the LightGBM scores over the cost grid (D15, D16).
@@ -52,12 +59,14 @@ from src.features.engineer import AMOUNT
 from src.features.preprocess import LABEL
 from src.models.calibrate import calibrate, daily_frauds, fit_end_day, reliability_table
 from src.models.drift import BLOCK
+from src.models.final_test import results_tables
+from src.models.train import EVAL_COLUMNS
 from src.utils.config import load_config, set_seed
 
 logger = logging.getLogger(__name__)
 
-# The config key of each split's report file. "test" (blocks 5-6) is added at step 15.1.
-REPORT_FILES = {"validation": "validation_report"}
+# The config key of each split's report file: block 4, or the final test (blocks 5-6, step 15.1b).
+REPORT_FILES = {"validation": "validation_report", "test": "test_report"}
 WITH_ANOMALY, ANOMALY = "lgbm_if", "iforest"  # the RQ2 --model names in src/models/train.py (step 12.2)
 RANDOM = "random"  # not a --model: a seeded random ranking of the same rows, made here (see random_scores)
 SCORED_MODELS = [BASELINE, IMPROVED, WITH_ANOMALY, ANOMALY]  # the models whose stage 3 files are read
@@ -87,7 +96,7 @@ ARM_COLORS = {FROZEN: "#2a78d6", RETRAINED: "#eb6834"}
 STABLE = "stable"
 NAMES |= {STABLE: "Stable LightGBM"}
 STABLE_METRICS = ["pr_auc", "roc_auc", "precision_at_k"]
-DRIFT_RUNS = {"validation": "rehearsal"}  # the drift run behind each split; "test" (blocks 4-6) comes at step 15.1
+DRIFT_RUNS = {"validation": "rehearsal", "test": "test"}  # the drift run behind each split: blocks 3-4, or 4-6
 
 
 def check_cards(scores: dict[str, pd.DataFrame]) -> None:
@@ -96,6 +105,35 @@ def check_cards(scores: dict[str, pd.DataFrame]) -> None:
         raise ValueError("A score file has no uid column; rerun stage 3 (python -m src.models.train) for every model")
     if any(not scored[UID].equals(scores[BASELINE][UID]) for scored in scores.values()):
         raise ValueError("The score files hold different card IDs; rerun stage 3 for every model")
+
+
+def load_test_inputs(cfg: dict) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+    """The final test's results tables and scores (step 15.1a), read, not refitted.
+
+    One file holds every model's scores on the same rows (blocks 4-6). Each
+    model's results table is recomputed from it by the final test's own
+    results_tables and must equal the saved one on every window; otherwise one
+    of the files is left over from another run. Returns the results tables and,
+    per model, its scores on the test blocks and on the tune block, each as a
+    stage 3 score table (the evaluation columns and `score`).
+    """
+    processed, reports, files = cfg["paths"]["processed_dir"], cfg["paths"]["reports_dir"], cfg["files"]
+    saved = pd.read_parquet(processed / files["test_scores"])
+    results = {m: pd.read_csv(reports / files["test_results"].format(model=m)) for m in SCORED_MODELS}
+    recomputed = results_tables(saved, cfg)
+    labels = ["model", "window"]
+    for m in SCORED_MODELS:
+        if not (results[m].shape == recomputed[m].shape and results[m].columns.equals(recomputed[m].columns)
+                and results[m][labels].equals(recomputed[m][labels])
+                and np.allclose(results[m].drop(columns=labels), recomputed[m].drop(columns=labels))):
+            raise ValueError(f"{m}: the saved test scores do not reproduce {files['test_results'].format(model=m)}; "
+                             "rerun python -m src.models.final_test")
+
+    def by_model(blocks: list[int]) -> dict[str, pd.DataFrame]:
+        rows = saved[saved[BLOCK].isin(blocks)].reset_index(drop=True)
+        return {m: rows[EVAL_COLUMNS].assign(**{SCORE: rows[m]}) for m in SCORED_MODELS}
+
+    return results, by_model(cfg["split"]["test_blocks"]), by_model(cfg["split"]["tune_blocks"])
 
 
 def random_scores(scored: pd.DataFrame, seed: int) -> pd.DataFrame:
@@ -303,16 +341,31 @@ def format_room(room: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def load_calibrated(cfg: dict, scored: pd.DataFrame) -> tuple[np.ndarray, dict]:
-    """Calibrated p for each row of the calibration model's score file, from the saved calibrator (step 13.1).
+def format_by_block(results: dict[str, pd.DataFrame], k: int) -> pd.DataFrame:
+    """Every model on every window of the final test at budget k, as text (D13): block 4, each test
+    block and the test blocks together, read from the saved results tables. Values only, no intervals."""
+    rows = []
+    for m in SCORED_MODELS:
+        for row in results[m][results[m]["k"] == k].to_dict("records"):
+            rows.append({"Model": NAMES[m], "Window": row["window"],
+                         **{LABELS[metric]: format(row[metric], DECIMALS[metric])
+                            for metric in compare.RANKING_METRICS + compare.BUDGET_METRICS}})
+    return pd.DataFrame(rows)
+
+
+def load_calibrated(cfg: dict, scored: pd.DataFrame, fit_scored: pd.DataFrame) -> tuple[np.ndarray, dict]:
+    """Calibrated p for each row of the calibration model's scores, from the saved calibrator (step 13.1).
 
     Read, not refitted. The calibrator records what it was fitted on, and that
-    must match this score file's rows before fit_end_day: the same model, days,
+    must match the tune block's rows before fit_end_day: the same model, days,
     row count and fraud count. Otherwise it is left over from another run, or
-    was fitted on days inside the label gap, and the script stops.
+    was fitted on days inside the label gap, and the script stops. fit_scored
+    holds the tune block's scores: in the validation split the same table as
+    scored, in the final test block 4, while scored is blocks 5-6, which the
+    calibrator never saw.
     """
     calibrator = json.loads((cfg["paths"]["processed_dir"] / cfg["files"]["calibrator"]).read_text(encoding="utf-8"))
-    fit = scored[scored[DAY] < fit_end_day(cfg)]
+    fit = fit_scored[fit_scored[DAY] < fit_end_day(cfg)]
     expected = {"model": cfg["calibration"]["model"], "fit_days": [int(fit[DAY].min()), int(fit[DAY].max())],
                 "fit_rows": len(fit), "fit_frauds": int(fit[LABEL].sum())}
     if any(calibrator[key] != value for key, value in expected.items()):
@@ -497,13 +550,13 @@ def format_daily_frauds(daily: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def plot_policies(points: pd.DataFrame, review: float, friction: float, path: Path) -> None:
+def plot_policies(points: pd.DataFrame, review: float, friction: float, path: Path, where: str) -> None:
     """RQ3 figure: each policy's savings against the alerts it sends a day, at the headline costs.
 
     Policies A and B are lines over the budgets k (they send k alerts a day);
     Policy C has no cap, so it is one point wherever its threshold puts it. The
     bars are 95% intervals. Alerts on the x axis show what each policy's
-    savings cost in analyst time.
+    savings cost in analyst time. where names the window in the title.
     """
     fig = Figure(figsize=(7.5, 4.2))
     ax = fig.subplots()
@@ -521,15 +574,16 @@ def plot_policies(points: pd.DataFrame, review: float, friction: float, path: Pa
     ax.set_xlim(0, points["alerts_per_day"].max() * 1.08)
     ax.set_ylim(bottom=min(0, points["savings_low"].min()))
     ax.set(xlabel="Mean alerts per day (Policies A and B: the budget k)", ylabel="Savings over the window",
-           title=f"Savings by policy on block 4 (development check), review \\${review:g}, friction \\${friction:g}")
+           title=f"Savings by policy {where}, review \\${review:g}, friction \\${friction:g}")
     ax.legend(frameon=False, loc="upper left")
     compare._tidy(ax)
     fig.savefig(path, dpi=150, bbox_inches="tight")
 
 
-def rq3_results(scored: pd.DataFrame, counts: pd.DataFrame, cfg: dict) -> dict:
-    """Everything the RQ3 section needs: the tables (numbers), the figure points and the calibration check."""
-    p, calibrator = load_calibrated(cfg, scored)
+def rq3_results(scored: pd.DataFrame, counts: pd.DataFrame, cfg: dict, fit_scored: pd.DataFrame) -> dict:
+    """Everything the RQ3 section needs: the tables (numbers), the figure points and the calibration check.
+    fit_scored: the tune block's scores, which the saved calibrator must match."""
+    p, calibrator = load_calibrated(cfg, scored, fit_scored)
     ev, level, k = cfg["evaluation"], cfg["stats"]["level"], cfg["results"]["decision_k"]
     review, friction = ev["review_cost"], ev["friction_cost"]
     days = policy_days(scored, p, ev["budgets"], ev["review_costs"], ev["friction_costs"])
@@ -543,7 +597,7 @@ def rq3_results(scored: pd.DataFrame, counts: pd.DataFrame, cfg: dict) -> dict:
     }
 
 
-def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str) -> str:
+def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str, split: str) -> str:
     """The text of the RQ3 section, appended to the results file after RQ2."""
     ev, k = cfg["evaluation"], cfg["results"]["decision_k"]
     review, friction = ev["review_cost"], ev["friction_cost"]
@@ -551,14 +605,24 @@ def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str) -
     first, last = calibrator["fit_days"]
     days = scored[DAY].nunique()
     model = cfg["calibration"]["model"]
+    if split == "test":
+        lead = (f"**Final test.** Policies B and C use p, the {NAMES[model]} score calibrated by the Platt "
+                f"calibrator of step 13.1, fitted on days {first}-{last} of block {cfg['split']['tune_blocks'][0]}, "
+                f"before the {cfg['split']['gap_days']}-day gap: it never saw these rows. Policy A ranks by the raw "
+                f"score, so its rows equal the final test's results (test_results_{model}.csv).")
+        rule = "on the final test"
+    else:
+        lead = (f"**Development check, not the answer to RQ3.** Policies B and C use p, the {NAMES[model]} score "
+                f"calibrated by the Platt calibrator of step 13.1, which was fitted on days {first}-{last} of this "
+                f"same block ({last - first + 1} of its {days} days). On those days B and C are judged partly on "
+                "labels the calibrator saw. RQ3 is answered on the final test (blocks 5-6), whose rows the "
+                f"calibrator never sees. Policy A ranks by the raw score, so its rows equal the stage 3 results "
+                f"(results_{model}.csv).")
+        rule = "rehearsed on block 4"
     lines = [
         "## RQ3: rank by probability or by expected loss? (D15, D16)",
         "",
-        f"**Development check, not the answer to RQ3.** Policies B and C use p, the {NAMES[model]} score "
-        f"calibrated by the Platt calibrator of step 13.1, which was fitted on days {first}-{last} of this same "
-        f"block ({last - first + 1} of its {days} days). On those days B and C are judged partly on labels the "
-        "calibrator saw. RQ3 is answered on the final test (blocks 5-6), whose rows the calibrator never sees. "
-        f"Policy A ranks by the raw score, so its rows equal the stage 3 results (results_{model}.csv).",
+        lead,
         "",
         "All three policies run on the same LightGBM scores. Policy A: each day's top k by score. Policy B: each "
         "day's top k by expected loss = p x amount, ties to the lower TransactionID. Policy C: no daily cap; "
@@ -573,7 +637,7 @@ def rq3_markdown(rq3: dict, scored: pd.DataFrame, cfg: dict, figure_link: str) -
         "Difference = Policy B - Policy A, on the same days. Precision@k and recall@k count transactions, so they "
         "treat a $5 fraud and a $2,000 fraud alike; savings weigh each by its amount.",
         "",
-        f"**Decision rule (M3 plan), rehearsed on block 4.** {rq3_answer(rq3['rq3'], k)}",
+        f"**Decision rule (M3 plan), {rule}.** {rq3_answer(rq3['rq3'], k)}",
         "",
         "### Sensitivity: Policy B - Policy A savings by friction cost",
         "",
@@ -620,8 +684,9 @@ def load_drift(cfg: dict, split: str, stage3: pd.DataFrame) -> tuple[pd.DataFram
 
     On the tune block (block 4) the retrained arm was fitted on exactly the M2
     training rows, so its scores must equal stage 3's LightGBM scores, value
-    for value, on the same rows. Otherwise one of the files is left over from
-    another run, and the script stops before computing anything.
+    for value, on the same rows (in the final test, the final test's block-4
+    LightGBM scores, which equal stage 3's). Otherwise one of the files is left
+    over from another run, and the script stops before computing anything.
     """
     run = DRIFT_RUNS[split]
     processed, files = cfg["paths"]["processed_dir"], cfg["files"]
@@ -634,8 +699,9 @@ def load_drift(cfg: dict, split: str, stage3: pd.DataFrame) -> tuple[pd.DataFram
     tune = drift[drift[BLOCK].isin(cfg["split"]["tune_blocks"])].reset_index(drop=True)
     rows = [KEY, DAY, LABEL, AMOUNT]
     if not (tune[rows].equals(stage3[rows]) and np.array_equal(tune[RETRAINED], stage3[SCORE])):
+        rerun = "python -m src.models.final_test" if run == "test" else f"python -m src.models.drift --{run}"
         raise ValueError(f"The {run} drift scores do not reproduce stage 3's {cfg['drift']['model']} scores on "
-                         f"the tune block; rerun python -m src.models.drift --{run}")
+                         f"the tune block; rerun {rerun}")
     return drift, feature_psi, screen
 
 
@@ -826,7 +892,8 @@ def plot_drift(months: pd.DataFrame, k: int, title: str, path: Path) -> None:
     fig.savefig(path, dpi=150)
 
 
-def rq4_markdown(rq4: dict, drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict, figure_link: str) -> str:
+def rq4_markdown(rq4: dict, drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg: dict, figure_link: str,
+                 split: str) -> str:
     """The text of the RQ4 and PSI sections, appended to the results file after RQ3."""
     k, split_cfg = cfg["results"]["decision_k"], cfg["split"]
     gap, tune = split_cfg["gap_days"], split_cfg["tune_blocks"][0]
@@ -849,20 +916,27 @@ def rq4_markdown(rq4: dict, drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg:
              f"ROC-AUC {by_block('roc_auc', '.4f')}")
     psi_cfg = cfg["psi"]
     score_psi = ", ".join(f"block {block}: {value:.4f}" for block, value in rq4["score_psi"].items())
+    arms = (f"Frozen: LightGBM fitted once on days 0-{frozen_last} and used unchanged on {blocks_text(blocks)}. "
+            "Retrained: before each later block, the preprocessing state and the model are refitted from scratch "
+            f"on every day up to the {gap}-day gap ({retrained_windows}). On block {first} the retrained model is "
+            "the frozen one.")
+    if split == "test":
+        lead = (f"**Final test.** {arms} It is the Milestone 2 LightGBM: the script stops unless its block-{first} "
+                "scores equal the final test's LightGBM scores, which equal stage 3's.")
+        rule = f"on the final test ({blocks_text(later)})"
+    else:
+        lead = (f"**Rehearsal on validation data, not the answer to RQ4.** {arms} Days {first_day[first]}-{m2_last} "
+                f"of block {first} are Milestone 2 training rows, but this frozen model never saw them. Block "
+                f"{tune}'s retrained model is the Milestone 2 LightGBM: the script stops unless its scores equal "
+                f"stage 3's exactly. RQ4 is answered on the final test ({blocks_text(final_blocks)}, frozen on days "
+                f"0-{final_frozen_last}).")
+        rule = f"rehearsed on {blocks_text(later)}"
     lines = [
         "",
         "## RQ4: how fast does a frozen model decay, and how much does retraining recover? (D20)",
         "",
-        f"**Rehearsal on validation data, not the answer to RQ4.** Frozen: LightGBM fitted once on days "
-        f"0-{frozen_last} and used unchanged on {blocks_text(blocks)}. Retrained: before each later block, the "
-        f"preprocessing state and the model are refitted from scratch on every day up to the {gap}-day gap "
-        f"({retrained_windows}). On block {first} the retrained model is the frozen one. Days "
-        f"{first_day[first]}-{m2_last} of block {first} are Milestone 2 training rows, but this frozen model never "
-        f"saw them. Block {tune}'s retrained model is the "
-        "Milestone 2 LightGBM: the script stops unless its scores equal stage 3's exactly. RQ4 is answered on the "
-        f"final test ({blocks_text(final_blocks)}, frozen on days 0-{final_frozen_last}). Both arms use the D11 "
-        "settings, with D2 early stopping inside their own window. Policy A (each day's top k by score), review "
-        f"cost ${review} per alert.",
+        f"{lead} Both arms use the D11 settings, with D2 early stopping inside their own window. Policy A (each "
+        f"day's top k by score), review cost ${review} per alert.",
         "",
         "### By month",
         "",
@@ -883,8 +957,7 @@ def rq4_markdown(rq4: dict, drift: pd.DataFrame, feature_psi: pd.DataFrame, cfg:
         "Difference = retrained - frozen, both scoring the same transactions on the same drawn days (D18), so "
         "the month's own difficulty and fraud rate cancel out.",
         "",
-        f"**Decision rule (M3 plan), rehearsed on {blocks_text(later)}.** "
-        f"{rq4_answer(rq4['rq4'], k, blocks_text(later))}",
+        f"**Decision rule (M3 plan), {rule}.** {rq4_answer(rq4['rq4'], k, blocks_text(later))}",
         "",
         f"![Frozen and retrained LightGBM by month]({figure_link})",
         "",
@@ -918,7 +991,7 @@ def format_stable(table: pd.DataFrame) -> pd.DataFrame:
     return text
 
 
-def stable_markdown(table: pd.DataFrame, screen: pd.DataFrame, drift: pd.DataFrame, cfg: dict) -> str:
+def stable_markdown(table: pd.DataFrame, screen: pd.DataFrame, drift: pd.DataFrame, cfg: dict, split: str) -> str:
     """The text of the stability screen section (D21, step 14.4), appended after the PSI section."""
     split_cfg, psi_cfg = cfg["split"], cfg["psi"]
     blocks = sorted(drift[BLOCK].unique())
@@ -930,7 +1003,8 @@ def stable_markdown(table: pd.DataFrame, screen: pd.DataFrame, drift: pd.DataFra
         "",
         "## Stability screen: the frozen model without its unstable features (D21)",
         "",
-        f"**Rehearsal on validation data.** Each of the frozen model's {len(screen)} features is screened inside "
+        f"**{'Final test' if split == 'test' else 'Rehearsal on validation data'}.** Each of the frozen model's "
+        f"{len(screen)} features is screened inside "
         f"its own training window: PSI between the window's first block (days 0-{split_cfg['block_days'] - 1}) "
         f"and its last (days {late_first}-{frozen_last}), both encoded as the frozen model sees them. Features "
         f"above {psi_cfg['large_shift']:g} are dropped, and LightGBM is refitted on the same rows with the same "
@@ -956,12 +1030,44 @@ def stable_markdown(table: pd.DataFrame, screen: pd.DataFrame, drift: pd.DataFra
     return "\n".join(lines)
 
 
+def by_block_lines(results: dict[str, pd.DataFrame], cfg: dict) -> list[str]:
+    """The final test's section by block (D13): every model on every window at the decision k."""
+    k, test = cfg["results"]["decision_k"], cfg["split"]["test_blocks"]
+    return [
+        "## By block (D13)",
+        "",
+        compare.markdown_table(format_by_block(results, k)),
+        "",
+        f"Policy A at k = {k}; precision@k and recall@k are means over the window's days, savings its total. "
+        f"Read from {cfg['files']['test_results']}. Block "
+        f"{cfg['split']['tune_blocks'][0]} is the validation month, scored by the same frozen models, so its rows "
+        "equal the Milestone 2 and stage 3 results. Intervals, paired differences and the decision rules below "
+        f"use {blocks_text(test)} together.",
+        "",
+    ]
+
+
 def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers: dict[str, str],
-                    scored: pd.DataFrame, window: str, split: str, cfg: dict) -> str:
-    """The text of the results file. tables and answers are keyed as PAIRS."""
+                    scored: pd.DataFrame, window: str, split: str, cfg: dict,
+                    results: dict[str, pd.DataFrame]) -> str:
+    """The text of the results file. tables and answers are keyed as PAIRS. results (the saved
+    results tables) is used by the final test's section by block only."""
     stats, review_cost = cfg["stats"], cfg["evaluation"]["review_cost"]
     days = scored[DAY].nunique()
     fraud_card_days = scored[scored[LABEL] == 1].groupby([DAY, UID], observed=True).ngroups
+    counts = (f"on days {scored[DAY].min()}-{scored[DAY].max()}: {len(scored):,} transactions, "
+              f"{int(scored[LABEL].sum()):,} frauds on {fraud_card_days:,} fraud card-days.")
+    if split == "test":
+        intro = (f"Final test results {counts} Scored once, at step 15.2, by the models of "
+                 "`python -m src.models.final_test`: fitted on the Milestone 2 training rows exactly as in "
+                 "Milestone 2, and stopped unless their block-4 scores equal stage 3's. Nothing was tuned on these "
+                 "blocks, and nothing is refitted here.")
+        rule = "on the final test"
+    else:
+        intro = (f"Validation results {counts} Not the final test, which is blocks 5-6, scored once at step 15.2. "
+                 "Read from the score files saved by stage 3; nothing is refitted, so the logistic regression and "
+                 "LightGBM values equal the Milestone 2 results (m2_comparison.md).")
+        rule = "rehearsed on block 4"
 
     def paired(name: str, metrics: list[str]) -> str:
         return compare.markdown_table(format_paired(tables[name], metrics, *PAIRS[name]))
@@ -972,18 +1078,14 @@ def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers
         f"Generated by `python -m src.evaluation.results --split {split}`. Do not edit by hand: a rerun "
         "overwrites this file.",
         "",
-        f"Validation results on days {scored[DAY].min()}-{scored[DAY].max()}: {len(scored):,} transactions, "
-        f"{int(scored[LABEL].sum()):,} frauds on {fraud_card_days:,} fraud card-days. Not the final test, which "
-        "is blocks 5-6, scored once at step 15.2. Read from the score files saved by stage 3; nothing is "
-        "refitted, so the logistic regression and LightGBM values equal the Milestone 2 results "
-        "(m2_comparison.md). Policy A (each day's top k transactions by score), review cost "
-        f"${review_cost} per alert.",
+        f"{intro} Policy A (each day's top k transactions by score), review cost ${review_cost} per alert.",
         "",
         f"Intervals: {stats['level']:.0%} day-level paired bootstrap (D18): {stats['n_resamples']:,} resamples "
         f"of the {days} days, seed {cfg['seed']}, with the same drawn days for every scoring. A difference is "
         "measurable when its interval excludes 0. Wilcoxon p: two-sided signed-rank test on the "
         f"{days} daily precision@k differences.",
         "",
+        *(by_block_lines(results, cfg) if split == "test" else []),
         "## RQ1: LightGBM vs the logistic baseline",
         "",
         paired("rq1", TRANSACTION_METRICS),
@@ -996,7 +1098,7 @@ def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers
         "Share of room closed = difference / (perfect ranking - logistic regression), as in step 8.2. A "
         "perfect ranking puts every fraud above every genuine transaction.",
         "",
-        f"**Decision rule (M3 plan), rehearsed on block 4.** {answers['rq1']}",
+        f"**Decision rule (M3 plan), {rule}.** {answers['rq1']}",
         "",
         "## Card level (D19)",
         "",
@@ -1011,13 +1113,13 @@ def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers
         "",
         "LightGBM + anomaly score is LightGBM with the same settings (D11) and one more feature: the Isolation "
         "Forest anomaly score, from a forest fitted on the training rows without labels. Both models are fitted "
-        "on the same training rows and scored on the same block-4 rows.",
+        f"on the same training rows and scored on the same {'test' if split == 'test' else 'block-4'} rows.",
         "",
         paired("rq2", TRANSACTION_METRICS),
         "",
         "Difference = LightGBM + anomaly score - LightGBM.",
         "",
-        f"**Decision rule (M3 plan), rehearsed on block 4.** {answers['rq2']}",
+        f"**Decision rule (M3 plan), {rule}.** {answers['rq2']}",
         "",
         "### The anomaly score alone",
         "",
@@ -1035,11 +1137,19 @@ def report_markdown(tables: dict[str, pd.DataFrame], room: pd.DataFrame, answers
 
 def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
     """Compute every metric with its interval, write the results file, and
-    return the paired tables (numbers, not text), keyed as PAIRS."""
-    results, scores = compare.load_inputs(cfg, SCORED_MODELS)  # same rows in every file; each reproduces its CSV
+    return the paired tables (numbers, not text), keyed as PAIRS.
+
+    validation: stage 3's block-4 files. test: the final test's files, scored
+    on the test blocks together; their block-4 rows are the tune block that the
+    drift file and the calibrator are checked against."""
+    if split == "test":
+        results, scores, tune_scores = load_test_inputs(cfg)  # one score file; it reproduces every results table
+    else:
+        results, scores = compare.load_inputs(cfg, SCORED_MODELS)  # same rows in every file; each reproduces its CSV
+        tune_scores = scores  # the validation window is the tune block itself
     check_cards(scores)
     # Checked now, so a stale drift file stops the script before the long bootstrap.
-    drift, feature_psi, screen = load_drift(cfg, split, scores[cfg["drift"]["model"]])
+    drift, feature_psi, screen = load_drift(cfg, split, tune_scores[cfg["drift"]["model"]])
     evaluation, stats = cfg["evaluation"], cfg["stats"]
     budgets, review_cost = evaluation["budgets"], evaluation["review_cost"]
     scores[RANDOM] = random_scores(scores[BASELINE], cfg["seed"])
@@ -1061,29 +1171,34 @@ def write_results(cfg: dict, split: str) -> dict[str, pd.DataFrame]:
     k = cfg["results"]["decision_k"]
     answers = {"rq1": rq1_answer(tables["rq1"], room, k), "rq2": rq2_answer(tables["rq2"], k),
                "anomaly": anomaly_answer(tables["anomaly"], k)}
-    window = results[BASELINE]["window"].iloc[0]
-    text = report_markdown(tables, room, answers, scores[BASELINE], window, split, cfg)
+    window = results[BASELINE]["window"].iloc[-1]  # the last window: block 4, or the test blocks together (D13)
+    text = report_markdown(tables, room, answers, scores[BASELINE], window, split, cfg, results)
+    final = split == "test"
 
     # RQ3 (D15, D16): Policies A-C on the calibration model's scores, with the same drawn days.
     start = time.perf_counter()
-    rq3 = rq3_results(scores[cfg["calibration"]["model"]], counts, cfg)
+    model = cfg["calibration"]["model"]
+    rq3 = rq3_results(scores[model], counts, cfg, tune_scores[model])
     reports_dir, figures_dir = cfg["paths"]["reports_dir"], cfg["paths"]["figures_dir"]
     figures_dir.mkdir(parents=True, exist_ok=True)
     figure = figures_dir / cfg["results"]["figures"][split]["policies"]
-    plot_policies(rq3["rq3_points"], evaluation["review_cost"], evaluation["friction_cost"], figure)
+    where = (f"on the final test ({blocks_text(cfg['split']['test_blocks'])})" if final
+             else "on block 4 (development check)")
+    plot_policies(rq3["rq3_points"], evaluation["review_cost"], evaluation["friction_cost"], figure, where)
     logger.info("RQ3 in %.0f s; saved %s", time.perf_counter() - start, figure)
     link = Path(os.path.relpath(figure, reports_dir)).as_posix()  # relative, so it works on GitHub and in a clone
-    text += rq3_markdown(rq3, scores[cfg["calibration"]["model"]], cfg, link)
+    text += rq3_markdown(rq3, scores[model], cfg, link, split)
 
     # RQ4 (D20), the PSI monitor and the stability screen (D21): the drift run's three arms, feature PSI and screen.
     start = time.perf_counter()
     rq4 = rq4_results(drift, feature_psi, cfg)
     figure = figures_dir / cfg["results"]["figures"][split]["drift"]
-    plot_drift(rq4["rq4_months"], cfg["results"]["decision_k"],
-               f"Frozen vs retrained LightGBM by block ({DRIFT_RUNS[split]} on {split} data)", figure)
+    run = "final test" if final else f"{DRIFT_RUNS[split]} on {split} data"
+    plot_drift(rq4["rq4_months"], cfg["results"]["decision_k"], f"Frozen vs retrained LightGBM by block ({run})",
+               figure)
     logger.info("RQ4 in %.0f s; saved %s", time.perf_counter() - start, figure)
-    text += rq4_markdown(rq4, drift, feature_psi, cfg, Path(os.path.relpath(figure, reports_dir)).as_posix())
-    text += stable_markdown(rq4["rq4_stable"], screen, drift, cfg)
+    text += rq4_markdown(rq4, drift, feature_psi, cfg, Path(os.path.relpath(figure, reports_dir)).as_posix(), split)
+    text += stable_markdown(rq4["rq4_stable"], screen, drift, cfg, split)
 
     out = reports_dir / cfg["files"][REPORT_FILES[split]]
     out.write_text(text, encoding="utf-8")

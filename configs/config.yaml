@@ -27,6 +27,7 @@ files:
   comparison: m2_comparison.md      # to reports_dir: baseline vs LightGBM table on block 4; generated, so safe to rerun
   # Written by src/evaluation/results.py (step 11.3):
   validation_report: m3_validation.md  # to reports_dir: M3 validation results on block 4 with intervals; generated
+  test_report: m3_test.md              # to reports_dir: the final test on blocks 5-6 with intervals (--split test, step 15.1b); generated
   # Written by src/models/calibrate.py (step 13.1):
   calibrator: calibrator.json       # to processed_dir: Platt slope and intercept, reused by Policies B and C and the dashboard
   # Written by src/models/drift.py (step 14.3); {run} is rehearsal (blocks 3-4) or test (blocks 4-6):
@@ -116,6 +117,9 @@ results:
     validation:
       policies: m3_val_policies.png   # RQ3 (step 13.4): savings of Policies A-C against alerts per day, headline costs
       drift: m3_val_drift.png         # RQ4 (step 14.3): precision@k and PR-AUC by block, frozen vs retrained
+    test:                             # the final test (step 15.1b): the same two figures on blocks 5-6 and 4-6
+      policies: m3_test_policies.png
+      drift: m3_test_drift.png
 
 # Baseline vs LightGBM comparison on block 4 (src/evaluation/compare.py, step 8.1).
 compare:

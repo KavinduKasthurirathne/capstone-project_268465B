@@ -13,6 +13,7 @@ import pytest
 
 from src.data.split import SECONDS_PER_DAY, add_blocks
 from src.evaluation.metrics import budget_results, ranking_metrics
+from src.evaluation.results import write_results
 from src.features.build_features import build_features
 from src.models import final_test
 from src.models.calibrate import calibrate, run_calibration
@@ -62,7 +63,8 @@ def make_cfg(root, unlocked: bool = True) -> dict:
     """The real config's settings and file names, with small blocks and folders under root."""
     return {
         "seed": REAL["seed"],
-        "paths": {"interim_dir": root / "interim", "processed_dir": root / "processed", "reports_dir": root / "reports"},
+        "paths": {"interim_dir": root / "interim", "processed_dir": root / "processed", "reports_dir": root / "reports",
+                  "figures_dir": root / "reports" / "figures"},
         "files": REAL["files"],
         "split": {"block_days": BLOCK_DAYS, "gap_days": GAP, "train_blocks": [1, 2, 3], "tune_blocks": [4],
                   "test_blocks": [5, 6]},
@@ -76,7 +78,11 @@ def make_cfg(root, unlocked: bool = True) -> dict:
         "calibration": REAL["calibration"],
         "drift": REAL["drift"],  # lgbm, blocks 4-6
         "psi": REAL["psi"],
-        "evaluation": {"budgets": BUDGETS, "review_cost": REVIEW_COST},
+        "evaluation": {"budgets": BUDGETS, "review_cost": REVIEW_COST, "friction_cost": 0,
+                       "review_costs": [2, REVIEW_COST], "friction_costs": [0, 20]},
+        # For the results script (step 15.1b): few resamples, and the decision k is the larger budget.
+        "stats": {"n_resamples": 50, "level": REAL["stats"]["level"]},
+        "results": {**REAL["results"], "decision_k": BUDGETS[-1], "psi_top": 5},
     }
 
 
@@ -242,6 +248,23 @@ def test_a_drift_run_that_differs_from_the_frozen_lightgbm_stops_the_run(prepare
     monkeypatch.setattr(final_test, "run_drift", nudged_run_drift)
     with pytest.raises(ValueError, match="frozen arm does not equal"):
         run_final_test(cfg)
+
+
+def test_the_results_script_reads_the_final_tests_outputs(final):
+    # Step 15.1b: the results script runs end to end on what the final test saved, and refits nothing.
+    tables = write_results(final, "test")
+    rq1 = tables["rq1"]
+    pooled = read_csv(final, "test_results", "lgbm").set_index(["window", "k"]).loc["test (blocks 5-6)"]
+    for k in BUDGETS:
+        row = rq1[(rq1["metric"] == "precision_at_k") & (rq1["k"] == k)]
+        assert row["lgbm"].item() == pytest.approx(pooled.loc[k, "precision_at_k"], rel=1e-12)
+    months = tables["rq4_months"]
+    assert list(zip(months["block"], months["arm"])) == [(4, "frozen"), (5, "frozen"), (5, "retrained"),
+                                                         (6, "frozen"), (6, "retrained")]
+    text = path(final, "reports_dir", "test_report").read_text(encoding="utf-8")
+    assert text.startswith("# Milestone 3 results: test (blocks 5-6)\n")
+    assert "Final test results on days 40-59: 600 transactions" in text
+    assert "Frozen: LightGBM fitted once on days 0-27 and used unchanged on blocks 4-6." in text
 
 
 def test_refused_while_locked_before_reading_anything(tmp_path):

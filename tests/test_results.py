@@ -10,10 +10,12 @@ from src.evaluation.metrics import (budget_results, daily_card_metrics, daily_me
                                     summarise_card_days, summarise_days)
 from src.evaluation.policy import flag_expected_loss, top_k_expected_loss, top_k_per_day
 from src.evaluation.psi import psi
-from src.evaluation.results import (anomaly_answer, random_scores, rq1_answer, rq2_answer, rq3_answer, rq4_answer,
-                                    room_table, with_interval, write_results)
+from src.evaluation.results import (NAMES, anomaly_answer, random_scores, rq1_answer, rq2_answer, rq3_answer,
+                                    rq4_answer, room_table, with_interval, write_results)
 from src.evaluation.stats import wilcoxon_p
 from src.models.calibrate import calibrate, run_calibration
+from src.models.final_test import results_tables
+from src.models.train import EVAL_COLUMNS, MODELS
 
 BUDGETS = [2, 5]
 
@@ -44,20 +46,20 @@ def block_rows(first_id: int, first_day: int, block: int, rng, fraud_rate: float
     })
 
 
-def save_drift(processed, blocks: list[pd.DataFrame]) -> None:
+def save_drift(processed, blocks: list[pd.DataFrame], run: str = "rehearsal") -> None:
     """The drift run's three files, as steps 14.3a and 14.4 save them: the scores of the three arms, a
     feature PSI table (12 made-up features, one column per block, across the three PSI bands), and the
     stability screen. The first block's values are 0, 0.05, ..., 0.55: two of them sit exactly on the band
     edges 0.1 and 0.25. Each later block's values are a multiple of them. The screen reuses them, so
-    f6-f11 (above 0.25) are dropped and f5 (exactly 0.25) is kept."""
-    pd.concat(blocks, ignore_index=True)[DRIFT_COLUMNS].to_parquet(processed / "drift_scores_rehearsal.parquet",
+    f6-f11 (above 0.25) are dropped and f5 (exactly 0.25) is kept. run: rehearsal or test."""
+    pd.concat(blocks, ignore_index=True)[DRIFT_COLUMNS].to_parquet(processed / f"drift_scores_{run}.parquet",
                                                                     index=False)
     numbers = sorted({int(b["block"].iloc[0]) for b in blocks})
     base = np.arange(len(PSI_FEATURES)) * 0.05
     psi_values = {block: base * (i + 1) for i, block in enumerate(numbers)}
     features = pd.Index(PSI_FEATURES, name="feature")
-    pd.DataFrame(psi_values, index=features).to_csv(processed / "drift_psi_rehearsal.csv")
-    pd.DataFrame({"psi": base, "dropped": base > 0.25}, index=features).to_csv(processed / "drift_screen_rehearsal.csv")
+    pd.DataFrame(psi_values, index=features).to_csv(processed / f"drift_psi_{run}.csv")
+    pd.DataFrame({"psi": base, "dropped": base > 0.25}, index=features).to_csv(processed / f"drift_screen_{run}.csv")
 
 
 def rehearsal_blocks(lgbm: pd.DataFrame, rng) -> list[pd.DataFrame]:
@@ -580,3 +582,165 @@ def test_stable_section_is_written_and_changes_nothing_before_it(tmp_path):
     new = report.read_text(encoding="utf-8")
     assert new[: new.index(header)] == text[: text.index(header)]
     assert new != text and figure.read_bytes() == drawn
+
+
+# --- The final test: --split test (step 15.1b) ---
+
+TEST_WINDOW = "test (blocks 5-6)"
+NOISE = {"baseline": 1.0, "lgbm": 0.3, "lgbm_if": 0.25, "iforest": 2.0}  # as in make_cfg
+
+
+def make_test_cfg(tmp_path) -> dict:
+    """make_cfg's project after a final test, saved as step 15.1a saves it.
+
+    The score file holds blocks 4-6. Block 4 is exactly the stage 3 rows and
+    scores (the final test stops otherwise); blocks 5 (days 100-107) and 6
+    (days 125-132) are new rows, scored with make_cfg's noise per model. p is
+    the saved calibrator on the LightGBM scores, and the results tables come
+    from the final test's own results_tables. The test drift run holds blocks
+    4-6: its frozen arm is the LightGBM scores, and retrained = frozen on block 4.
+    """
+    cfg = make_cfg(tmp_path)
+    processed, reports = tmp_path / "processed", tmp_path / "reports"
+    cfg["files"] |= {"test_scores": "test_scores.parquet", "test_results": "test_results_{model}.csv",
+                     "test_report": "m3_test.md"}
+    cfg["split"]["test_blocks"] = [5, 6]
+    cfg["results"]["figures"]["test"] = {"policies": "m3_test_policies.png", "drift": "m3_test_drift.png"}
+    rng = np.random.default_rng(2)
+    block4 = pd.read_parquet(processed / "scores_lgbm.parquet").drop(columns="score").assign(block=4)
+    for model in MODELS:
+        block4[model] = pd.read_parquet(processed / f"scores_{model}.parquet")["score"]
+    parts = [block4]
+    for block, first_day, first_id in [(5, 100, 2001), (6, 125, 3001)]:
+        rows = block_rows(first_id, first_day, block, rng)
+        parts.append(rows.assign(**{model: expit(rows["isFraud"] + noise * rng.normal(size=len(rows)))
+                                    for model, noise in NOISE.items()}))
+    scores = pd.concat(parts, ignore_index=True)[EVAL_COLUMNS + ["block"] + MODELS]
+    calibrator = json.loads((processed / "calibrator.json").read_text(encoding="utf-8"))
+    scores["p"] = calibrate(scores["lgbm"], calibrator)
+    scores.to_parquet(processed / "test_scores.parquet", index=False)
+    for model, table in results_tables(scores, cfg).items():
+        table.to_csv(reports / f"test_results_{model}.csv", index=False)
+    later = (scores["block"] > 4).to_numpy()
+    drift = scores.assign(frozen=scores["lgbm"], retrained=scores["lgbm"],
+                          stable=expit(scores["isFraud"] + 0.6 * rng.normal(size=len(scores))))
+    drift.loc[later, "retrained"] = expit(drift.loc[later, "isFraud"] + 0.2 * rng.normal(size=later.sum()))
+    save_drift(processed, [drift[drift["block"] == block] for block in [4, 5, 6]], run="test")
+    return cfg
+
+
+def saved_test_results(tmp_path, model: str) -> pd.DataFrame:
+    return pd.read_csv(tmp_path / "reports" / f"test_results_{model}.csv").set_index(["window", "k"])
+
+
+def test_test_split_values_equal_the_final_test_results_and_its_report_is_written(tmp_path):
+    cfg = make_test_cfg(tmp_path)
+    tables = write_results(cfg, "test")
+    # Every RQ1 and RQ2 value is the saved final-test result on blocks 5-6 together.
+    for name, models in [("rq1", ["baseline", "lgbm"]), ("rq2", ["lgbm", "lgbm_if"]), ("anomaly", ["iforest"])]:
+        table = tables[name]
+        for model in models:
+            pooled = saved_test_results(tmp_path, model).loc[TEST_WINDOW]
+            for metric in ["precision_at_k", "recall_at_k", "savings"]:
+                assert table.loc[table["metric"] == metric, model].tolist() == pytest.approx(
+                    pooled.loc[BUDGETS, metric].tolist(), rel=1e-12)
+            for metric in ["roc_auc", "pr_auc"]:
+                assert table.loc[table["metric"] == metric, model].item() == pytest.approx(pooled[metric].iloc[0],
+                                                                                          rel=1e-12)
+    # Policy A in RQ3 is LightGBM's final-test result too.
+    rq3, pooled = tables["rq3"], saved_test_results(tmp_path, "lgbm").loc[TEST_WINDOW]
+    for metric in ["precision_at_k", "recall_at_k", "savings"]:
+        assert rq3.loc[rq3["metric"] == metric, "policy_a"].tolist() == pytest.approx(
+            pooled.loc[BUDGETS, metric].tolist(), rel=1e-12)
+    reports = tmp_path / "reports"
+    text = (reports / "m3_test.md").read_text(encoding="utf-8")
+    assert text.startswith("# Milestone 3 results: test (blocks 5-6)\n")
+    assert "Final test results on days 100-132: 480 transactions" in text and "50 resamples of the 16 days" in text
+    assert text.count("**Decision rule (M3 plan), on the final test") == 4  # RQ1, RQ2, RQ3 and RQ4
+    for word in ["rehearsed", "Rehearsal", "Development check", "Validation results", "block-4 rows"]:
+        assert word not in text
+    assert "scored on the same test rows" in text
+    assert text.index("## By block (D13)") < text.index("## RQ1")
+    for name in ["m3_test_policies.png", "m3_test_drift.png"]:
+        assert (reports / "figures" / name).stat().st_size > 0
+    assert not (reports / "m3_validation.md").exists()  # the validation report is not touched
+    write_results(cfg, "test")
+    assert (reports / "m3_test.md").read_text(encoding="utf-8") == text  # a rerun gives the same text
+
+
+def test_test_split_by_block_rq3_and_rq4_use_the_final_tests_rows(tmp_path):
+    cfg = make_test_cfg(tmp_path)
+    tables = write_results(cfg, "test")
+    text = (tmp_path / "reports" / "m3_test.md").read_text(encoding="utf-8")
+    # By block (D13): every model on every window at the decision k (5), as saved.
+    for model in MODELS:
+        saved = saved_test_results(tmp_path, model).reset_index()
+        assert saved["window"].unique().tolist() == ["validation (block 4)", "test (block 5)", "test (block 6)",
+                                                     TEST_WINDOW]
+        for row in saved[saved["k"] == 5].to_dict("records"):
+            assert (f"| {NAMES[model]} | {row['window']} | {row['roc_auc']:.4f} | {row['pr_auc']:.4f} | "
+                    f"{row['precision_at_k']:.3f} | {row['recall_at_k']:.3f} | {row['savings']:,.0f} |") in text
+    # RQ3: p is the saved calibrator on the test rows, and Policy B is step 13.2's policy on it.
+    scores = pd.read_parquet(tmp_path / "processed" / "test_scores.parquet")
+    test = scores[scores["block"] >= 5]
+    scored = test[EVAL_COLUMNS].assign(score=test["lgbm"])
+    calibrator = json.loads((tmp_path / "processed" / "calibrator.json").read_text(encoding="utf-8"))
+    p = calibrate(scored["score"], calibrator)
+    assert np.array_equal(p, test["p"])
+    rq3 = tables["rq3"]
+    for k in BUDGETS:
+        direct = summarise_days(daily_metrics(scored, top_k_expected_loss(scored, p, k), review_cost=5))
+        assert rq3.loc[(rq3["metric"] == "savings") & (rq3["k"] == k), "policy_b"].item() == direct["savings"]
+    assert "**Final test.** Policies B and C use p" in text
+    assert "fitted on days 90-95 of block 4, before the 4-day gap: it never saw these rows" in text
+    assert "Checked on days 100-132, which it did not see" in text and "(test_results_lgbm.csv)" in text
+    # RQ4: block 4 first (frozen only), then blocks 5 and 6, and recovery on blocks 5-6 together.
+    months = tables["rq4_months"]
+    assert list(zip(months["block"], months["arm"])) == [(4, "frozen"), (5, "frozen"), (5, "retrained"),
+                                                         (6, "frozen"), (6, "retrained")]
+    assert "**Final test.** Frozen: LightGBM fitted once on days 0-85 and used unchanged on blocks 4-6." in text
+    assert "**Decision rule (M3 plan), on the final test (blocks 5-6).** Retrained - frozen precision@5" in text
+    assert "**Final test.** Each of the frozen model's 12 features" in text
+
+
+@pytest.mark.parametrize("change", ["label", "value", "window"])
+def test_test_scores_must_reproduce_the_saved_test_results(tmp_path, change):
+    cfg = make_test_cfg(tmp_path)
+    if change == "label":  # one block-5 label flipped in the score file
+        path = tmp_path / "processed" / "test_scores.parquet"
+        scores = pd.read_parquet(path)
+        i = scores.index[scores["block"] == 5][0]
+        scores.loc[i, "isFraud"] = 1 - scores.loc[i, "isFraud"]
+        scores.to_parquet(path, index=False)
+    else:  # one value, or one window's name, changed in a results table
+        path = tmp_path / "reports" / "test_results_iforest.csv"
+        results = pd.read_csv(path)
+        if change == "value":
+            results.loc[0, "precision_at_k"] += 0.001
+        else:
+            results.loc[results["window"] == "test (block 6)", "window"] = "test (block 7)"
+        results.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="saved test scores do not reproduce"):
+        write_results(cfg, "test")
+    assert not (tmp_path / "reports" / "m3_test.md").exists()
+
+
+def test_test_drift_file_must_match_the_final_test_on_block_4(tmp_path):
+    cfg = make_test_cfg(tmp_path)
+    path = tmp_path / "processed" / "drift_scores_test.parquet"
+    drift = pd.read_parquet(path)
+    i = drift.index[drift["block"] == 4][0]
+    drift.loc[i, "retrained"] = np.nextafter(drift.loc[i, "retrained"], 2)
+    drift.to_parquet(path, index=False)
+    with pytest.raises(ValueError, match="rerun python -m src.models.final_test"):
+        write_results(cfg, "test")
+    assert not (tmp_path / "reports" / "m3_test.md").exists()
+
+
+def test_test_calibrator_must_match_block_4_of_the_final_test(tmp_path):
+    cfg = make_test_cfg(tmp_path)
+    path = tmp_path / "processed" / "calibrator.json"
+    calibrator = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(calibrator | {"fit_frauds": calibrator["fit_frauds"] + 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="calibrator does not match"):
+        write_results(cfg, "test")
