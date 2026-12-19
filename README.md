@@ -122,6 +122,8 @@ Each RQ answered in full: [reports/m3_answers.md](reports/m3_answers.md). Every 
 
 ## Reproducing the results
 
+The [reproducibility checklist](docs/reproducibility.md) (Student Guide, Appendix A) lists the dependencies, hardware, seeds, data access, splits, preprocessing, settings and model structure, each with where to check it.
+
 **Needs:** Python 3.11, about 10 GB of free RAM (the final test, which reads all six blocks, peaks at 9.1 GiB; every other step stays under 7 GiB) and about 2 GB of free disk (about 1 GB for the data and outputs, 0.75 GB for the virtual environment). All settings, including the seed (42), are in [configs/config.yaml](configs/config.yaml).
 
 **1. Set up**, from the project folder, after putting the data in `data/raw/` (see [Dataset](#dataset)):
